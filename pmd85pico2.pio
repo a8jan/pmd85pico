@@ -1,0 +1,308 @@
+///////////////////////////////////////////////////////////////////////////////
+
+/*
+
+MIT License
+
+Copyright (c) 2026 Oliver Schmidt (https://a2retro.de/)
+Copyright (c) 2026 PMD 85 port by Jan Krupa
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+*/
+
+///////////////////////////////////////////////////////////////////////////////
+
+//                                        GPIO   Signal    PMD 85 K1 pin
+//                                        ----   ------    -------------
+.define         GPIO_IRQ         0     //    0   /INT       4  (see pmd85pico.h)
+.define public  GPIO_FI2         1     //    1   FI2        6
+.define public  GPIO_ADDR        2     //  2-9   A0-A7      20,18,8,10,12,21,14,16
+.define public  GPIO_DATA       10     // 10-17  D0-D7      15,13,11,9,7,5,3,1
+.define public  GPIO_IOR        18     //   18   /IOR      22
+.define public  GPIO_IOW        19     //   19   /IOW      19
+.define public  GPIO_RESET      20     //   20   RES       17
+
+// GPIO 21     free (intended as SD card /CS)
+// GPIO 22     free
+// GPIO 25     LED
+// GPIO 26-28  free (intended as SD card SPI1 SCK / TX / RX)
+
+.define public  SIZE_ADDR       18  // A0-A7 + D0-D7 + /IOR + /IOW
+.define public  SIZE_DATA        8
+
+// Delay applied by the 'write' state machine before sampling D0-D7, expressed
+// as two instruction delay slots (max 31 each). 31 + 32 = 63 cycles, which is
+// ~315ns at a 200MHz system clock. The 8080 already has valid data on the bus
+// when /IOW falls, so this is pure safety margin - see the note in 'write'.
+.define         WRITE_DELAY     31
+
+// Extra cycles /IOR and /IOW must stay high before the watchers re-arm, to
+// reject ringing on the rising edge. 31 => 32 cycles => ~160ns at 200MHz,
+// far shorter than the microseconds between consecutive 8080 I/O cycles.
+.define         STRB_SETTLE     31
+
+.define         IRQ_SYNC         0
+.define         IRQ_WRITE        1
+.define         IRQ_ADDR         2
+
+/*
+
+Implementation of the PMD 85 ROM module connector (K1) protocol:
+
+- The falling edge of /IOR or /IOW activates the 'addr' state machine.
+
+- On activation of the 'addr' state machine, the lines A0-A7, D0-D7, /IOR and
+  /IOW are latched and pushed into the 'addr' state machine RX FIFO.
+
+- In case of an 8080 OUT cycle, the lines D0-D7 are latched again WRITE_DELAY
+  cycles later and pushed into the 'write' state machine RX FIFO.
+
+- If a byte is pushed into the 'read' state machine TX FIFO while /IOR is low,
+  it is driven out to the lines D0-D7 until /IOR rises again. A byte that
+  arrives outside a read cycle is discarded without touching the data bus.
+
+*/
+
+///////////////////////////////////////////////////////////////////////////////
+
+.program addr
+
+.wrap_target
+
+idle:
+    wait 1 irq IRQ_ADDR         // wait for 'addr' IRQ to be set and clear it
+
+    in pins, SIZE_ADDR          // shift A0-A7 + D0-D7 + /IOR + /IOW into ISR
+
+    jmp pin idle                // jump to 'idle' if /IOW is high (= IN cycle)
+
+    irq IRQ_WRITE               // set 'write' IRQ
+
+.wrap
+
+% c-sdk {
+static inline void addr_program_set_config(pio_sm_config *c) {
+
+    // in_base:         GPIO_ADDR
+    sm_config_set_in_pins(c, GPIO_ADDR);
+
+    // shift_right:     false
+    // autopush:        true
+    // push_threshold:  SIZE_ADDR
+    sm_config_set_in_shift(c, false, true, SIZE_ADDR);
+
+    // pin:             GPIO_IOW
+    sm_config_set_jmp_pin(c, GPIO_IOW);
+}
+%}
+
+///////////////////////////////////////////////////////////////////////////////
+
+.program write
+
+/*
+
+Unlike the 6502, the 8080 puts its data on the bus in T2 - before /IOW falls -
+and holds it until after /IOW rises again. So sampling immediately would most
+likely already be correct. The delay is kept anyway because it costs nothing:
+/IOW stays low for well over 500ns at the PMD 85's 2.048MHz, so ~315ns lands
+comfortably in the middle of the valid window rather than near either edge.
+
+*/
+
+.wrap_target
+
+    wait 1 irq IRQ_WRITE [WRITE_DELAY]  // wait for 'write' IRQ, then settle
+    nop [WRITE_DELAY]                   // [WRITE_DELAY+1 further cycles]
+
+    in pins, SIZE_DATA          // shift D0-D7 into ISR
+
+.wrap
+
+% c-sdk {
+static inline void write_program_set_config(pio_sm_config *c) {
+
+    // in_base:         GPIO_DATA
+    sm_config_set_in_pins(c, GPIO_DATA);
+
+    // shift_right:     false
+    // autopush:        true
+    // push_threshold:  SIZE_DATA
+    sm_config_set_in_shift(c, false, true, SIZE_DATA);
+}
+%}
+
+///////////////////////////////////////////////////////////////////////////////
+
+/*
+
+Only /IOR is watched here, not /IOW. On the Apple II all three select lines
+mean "this card is being accessed" for both reads and writes, so the upstream
+code has to wait for all of them to go inactive. /IOR is different: it IS the
+read strobe, so "/IOR is high" already means "no read is in progress".
+
+Watching /IOW as well would in fact be harmful. The two strobes are mutually
+exclusive, so during an 8080 OUT cycle /IOR is high but /IOW is low - and a
+byte pushed into the TX FIFO at that moment (a core 1 bug, or a leftover from
+an earlier cycle) would make an 'all strobes high' check hold the data bus
+against the 8080's own drivers for the rest of the write cycle.
+
+Waiting on a single pin also means a plain 'wait' does the job, instead of the
+'mov x, pins' / 'jmp x!=y' polling loop - two instructions shorter, and no IN
+pin mapping needed at all.
+
+The 'jmp pin' right after the pull is a guard against a byte that arrives when
+no read cycle is in progress at all - core 1 responding too late, a duplicate
+push, or a push during an OUT cycle. Testing /IOR before driving rather than
+after means such a byte is dropped without the data bus ever being driven, so
+there is no contention window whatsoever, not even the ~3 cycles it would take
+to notice afterwards.
+
+This cannot discard a byte that was still wanted. /IOR stays low for the whole
+read cycle, so if core 1 answered in time the pin is still low here; and if it
+answered late the 8080 has already latched the bus, so the byte is worthless.
+The GPIO synchronizers delay the PIO's view of /IOR by ~2 cycles, which is far
+less than the time core 1 needs to decode and respond, so the falling edge is
+never missed either.
+
+*/
+
+.program read
+
+.wrap_target
+
+entry:
+    pull block                  // pull data into OSR, block on empty FIFO
+
+    jmp pin entry               // discard byte if /IOR is high (no read cycle)
+
+    out pins, SIZE_DATA         // shift OSR out to D0-D7
+
+    mov pindirs, ~null          // enable output of D0-D7
+
+    wait 1 gpio GPIO_IOR        // wait for /IOR to rise
+
+    mov pindirs, null           // disable output of D0-D7
+
+.wrap
+
+% c-sdk {
+static inline void read_program_set_config(pio_sm_config *c) {
+
+    // out_base:        GPIO_DATA
+    // out_count:       SIZE_DATA
+    sm_config_set_out_pins(c, GPIO_DATA, SIZE_DATA);
+
+    // shift_right:     true
+    // autopull:        false
+    // pull_threshold:  SIZE_DATA
+    sm_config_set_out_shift(c, true, false, SIZE_DATA);
+
+    // pin:             GPIO_IOR
+    sm_config_set_jmp_pin(c, GPIO_IOR);
+}
+%}
+
+///////////////////////////////////////////////////////////////////////////////
+
+.program sync
+
+    pull block                  // pull data into OSR, block on empty FIFO
+
+.wrap_target
+
+    mov x, osr                  // move OSR to X
+
+loop:
+    wait 1 gpio GPIO_FI2 [31]   // wait for FI2 to rise
+    nop [31]                    // [31+32 cycles to avoid false transitions]
+
+    wait 0 gpio GPIO_FI2 [31]   // wait for FI2 to fall
+    nop [31]                    // [31+32 cycles to avoid false transitions]
+
+    jmp x-- loop                // jump to 'loop' if X != 0, prior to decrement
+
+    irq IRQ_SYNC                // set 'sync' IRQ
+
+.wrap
+
+///////////////////////////////////////////////////////////////////////////////
+
+/*
+
+The strobe watchers re-arm only after the line has been continuously high for
+STRB_SETTLE+1 cycles (~160ns at 200MHz). Without that, ringing on the rising
+edge is read as the next falling edge and fires a second, phantom cycle - and
+because the 8080 still holds the port number on A0-A7 at that moment, the
+phantom looks exactly like a genuine repeat of the same access.
+
+Only the rising edge is debounced. The falling edge must stay immediate: it
+starts the ~140-280ns clock the card has to answer an IN within, and spending
+160ns of that on settling would eat most of the budget.
+
+*/
+
+.program ior
+
+top:
+    wait 0 gpio GPIO_IOR        // wait for /IOR to fall
+
+    irq prev set IRQ_ADDR       // set 'addr' IRQ on previous PIO block
+
+recheck:
+    wait 1 gpio GPIO_IOR [STRB_SETTLE]  // provisional rise, then settle
+
+    jmp pin top                 // still high => genuine, arm for the next fall
+
+    jmp recheck                 // glitch => keep waiting for the real rise
+
+% c-sdk {
+static inline void ior_program_set_config(pio_sm_config *c) {
+
+    // pin:             GPIO_IOR
+    sm_config_set_jmp_pin(c, GPIO_IOR);
+}
+%}
+
+///////////////////////////////////////////////////////////////////////////////
+
+.program iow
+
+top:
+    wait 0 gpio GPIO_IOW        // wait for /IOW to fall
+
+    irq prev set IRQ_ADDR       // set 'addr' IRQ on previous PIO block
+
+recheck:
+    wait 1 gpio GPIO_IOW [STRB_SETTLE]  // provisional rise, then settle
+
+    jmp pin top                 // still high => genuine, arm for the next fall
+
+    jmp recheck                 // glitch => keep waiting for the real rise
+
+% c-sdk {
+static inline void iow_program_set_config(pio_sm_config *c) {
+
+    // pin:             GPIO_IOW
+    sm_config_set_jmp_pin(c, GPIO_IOW);
+}
+%}
+
+///////////////////////////////////////////////////////////////////////////////
