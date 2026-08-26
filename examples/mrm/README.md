@@ -69,19 +69,6 @@ An SD card will not fit in that window - milliseconds, three orders of magnitude
 too slow - so image sources other than flash will need a chunk cache with the
 resident set prepared in advance.
 
-## Instrumentation
-
-Two CMake options, both on by default:
-
-* `MRM_INSTRUMENT` - counts reads that missed (`slow`), prefetches that finished
-  with a cycle already waiting (`late`), the narrowest window seen (`win_min`)
-  and the longest prefetch (`pf_max`). `slow` is the headline, but it cannot see
-  an overrun on its own - that is what `win_min` and `late` are for.
-* `MRM_PORT_LOG` - a bitmap of every I/O port the *machine* touched, ours or
-  not, plus the sequence of page-register writes. /IOR and /IOW arrive
-  undecoded, so the card sees every cycle in the system and doubles as a bus
-  analyser.
-
 ## Testing without a real image
 
 [`tools/mkpattern.py`](tools/mkpattern.py) generates a pattern image carrying

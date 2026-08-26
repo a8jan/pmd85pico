@@ -55,25 +55,9 @@ idea, but matching the emulator wins where the two disagree.
 
 ## The split strobe
 
-The PMD 85 delivers every read strobe twice. Harmless for the status port and
-for the module's `PA` reads, which are **passive** — ask twice, get the same
-answer. Not harmless for `IN 3Fh`, which **consumes** a byte: read it twice and
-a character vanishes from the stream.
-
-**`PMD85_FI2_FILTER` handles it in the library**, and is on by default. The
-runt is discarded in PIO on its FI2 phase, core 1 sees one cycle per read, and
-the pop is just a pop. Verified by pasting a large block through a full buffer
-in both directions with `TERM_DEDUP=0` — no characters lost, doubled or
-corrupted.
-
-`TERM_DEDUP` is the software fallback for when the filter is off: a SysTick
-timestamp absorbing a repeat within ~2 µs, gated on the previous bus cycle
-having been a read of this same port. See [`fifo`](../fifo) for why both
-conditions are needed.
-
-Writes are never split, and the [`mrm`](../mrm) soak is the evidence: exactly
-65537 page writes and exactly 131073 address writes against an 8080 program
-that performed exactly those numbers.
+`IN 3Fh` **consumes** a byte, and the PMD 85 delivers every read strobe twice —
+so read it twice and a character vanishes from the stream. The library handles
+this; see the top-level [README](../../README.md). The build fails without it.
 
 ## Buffering and flow control
 
@@ -156,11 +140,8 @@ the header format in code.
 ## Status line
 
 ```
-term: rx 0/4096 tx 0/4096  usb up  in=0 out=0 rom=0 dup=0
+TERM usb up  in=41590 out=18  rx 0/4096 tx 0/4096
 ```
 
-`dup` counts read strobes absorbed by the software de-duplication. With
-`PMD85_FI2_FILTER` on it stays at **zero** — there is nothing to absorb, since
-the runt never reaches core 1. With the filter off it should track `in`
-closely, the machine delivering every read twice. The LED follows the USB
-connection.
+`in` and `out` count bytes crossing the serial ports; `rx` and `tx` are the
+ring fill levels. The LED follows the USB connection.

@@ -34,7 +34,7 @@ The Apple II slot is memory-mapped; **K1 is I/O only**, reached with the 8080's
 The address lines arrive undecoded, straight off the 8228 system controller, so
 a card sees **every I/O cycle in the machine** and must decode A0-A7 itself.
 That is a nuisance, but it also means the card can watch what any software is
-doing - see `MRM_PORT_LOG` in [`examples/mrm`](examples/mrm).
+doing, which makes it useful as a bus analyser.
 
 ## Hardware
 
@@ -62,7 +62,8 @@ Each has its own README.
 
 | | |
 |:--|:--|
-| [`fifo`](examples/fifo) | A 32KB FIFO behind two I/O ports. The simplest thing that proves a card is alive, and the one example that needs the split-strobe workaround. |
+| [`fifo`](examples/fifo) | A 32KB FIFO behind two I/O ports. The simplest thing that proves a card is alive. |
+| [`fifo-read-dedupe`](examples/fifo-read-dedupe) | `fifo` with the split-strobe filter off, showing what a device model must do for itself instead. Documentation, not a card you would use. |
 | [`rmm`](examples/rmm) | ROM module emulation, v1 and v3 in one implementation. The PMD 85 boots from it. |
 | [`mrm`](examples/mrm) | Mega ROM Module - the v3 module plus a page register, serving 512KB images from flash. |
 | [`term`](examples/term) | A bootable ROM module and a serial port together: the module carries the 8080 program, the ports bridge it to a terminal on the PC. |

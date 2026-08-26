@@ -69,6 +69,12 @@ The 8080 side, from the Mega module's own loader:
 Reading past 8000h is the loader's business, not ours: it watches for H reaching
 80h, bumps the page and restarts at offset zero.
 
+A note for later: this example used to carry a port-capture facility - a
+bitmap of every I/O port the machine touched, ours or not, since /IOR and /IOW
+arrive undecoded and core 1 therefore sees every cycle in the system. It was
+genuinely useful for working out what unfamiliar software talks to, and it
+belongs in an example of its own rather than bolted onto this one.
+
 As in examples/rmm there is no de-duplication. The PMD 85 delivers every read
 strobe twice (see the PLATFORM QUIRK block in pmd85pico.h) but a PA read is
 passive, and a page write is idempotent, so both halves of a split strobe are
@@ -116,26 +122,18 @@ The split /IOR strobe stops mattering too: both halves find the line warm.
 MEASURED, on a real 512KB game collection - two full game loads, ~64000 PA
 reads, reaching 145KB into the image across six page switches:
 
-    win_min   3845 ns     write to read, the whole window
-    pf_max     620 ns     uncontended prefetch
-              1820 ns     worst seen, queued behind core 0's flash traffic
-    margin    ~2025 ns    win_min - pf_max, 53% of the window unused
+    window from the address write to the read    3845 ns
+    prefetch, uncontended                         620 ns
+    prefetch, worst seen                         1820 ns
+    margin                                      ~2025 ns, 53% unused
 
-    slow=0  late=0  unannounced=0
+    no late reads, no misses
 
-win_min barely moves - 3845, 3845, 3835 - because it is not a property of this
-card at all. It is the 8080 executing OUT then IN, about 7.9 T-states, and it
-is the minimum over every read the loader made.
-
-pf_max comes in steps of 600ns: 620, 1220, 1820. One flash cache line fill per
-step. The fill below reads a single line, so it can miss only once; the extra
-steps are core 0's own flash traffic queued ahead of ours in the QMI. If that
-ever needs to go away, the lever is getting core 0 off flash - but with 2us of
-margin there is no reason to.
-
-The instrumentation below is what produced these numbers and what would catch a
-regression - see MRM_INSTRUMENT. n_slow is the headline, but note that it
-cannot see an overrun on its own; that is what win_min and n_late are for.
+The window barely moves, because it is not a property of this card at all: it
+is the 8080 executing OUT then IN, about 7.9 T-states. The prefetch cost comes
+in 600ns steps, one flash cache line fill per step - the fill below reads a
+single line and can miss only once, so the extra steps are core 0's own flash
+traffic queued ahead of ours in the QMI.
 
 An SD card will not fit in this window - its latency is milliseconds, three
 orders of magnitude too slow - so image sources other than flash will still
@@ -181,7 +179,7 @@ Three things make it a harder test than any real software we have:
   case for the card by construction.
 
 - NOTHING SITS BETWEEN OUT 0FAh AND IN 0F8h, so the card is given the narrowest
-  window the 8080 can produce. That is what win_min should show.
+  window the 8080 can produce.
 
 - THE PAGE IS WRITTEN UNMASKED, counting 0..255, so three quarters of the
   writes exercise the four bit counter's wrap on a 512KB image.
@@ -302,9 +300,13 @@ detected - so the test is known to be capable of failing.
 #include <pico/stdio_usb.h>
 #include <hardware/clocks.h>
 #include <hardware/structs/busctrl.h>
-#include <hardware/structs/systick.h>
 
 #include <pmd85pico.h>
+
+#if !PMD85_FI2_FILTER
+#error "examples/mrm needs PMD85_FI2_FILTER. See examples/fifo-read-dedupe \
+for what a device model must do without it."
+#endif
 
 // 8255 register, from A1:A0
 #define REG_PA      0
@@ -410,7 +412,7 @@ static __always_inline void rom_prefetch(uint32_t addr) {
         flash. But core 0 streams instruction fetches through that same cache
         the whole time, so every separate load is another chance for the line
         to be evicted underneath us. Eight byte loads gave it eight chances and
-        drove pf_max from 570ns to 3150ns - most of the ~4us window. Two word
+        drove the prefetch from 570ns to 3150ns - most of the ~4us window. Two word
         loads a couple of cycles apart give it essentially none.
 
         pmd_rom is 8-aligned by rom.S and base is aligned by construction, so
@@ -443,7 +445,7 @@ Cycle counts, not values. n_bank in particular is how many writes reached the
 page register, not which page is selected - that is reg_bank, printed as page=.
 The status line calls it pgwr= for exactly that reason.
 */
-static volatile uint32_t n_rd, n_wr, n_rom, n_bank;
+static volatile uint32_t n_rom;
 static volatile bool     reset;
 
 static __always_inline uint32_t cur_addr(void) {
@@ -451,138 +453,6 @@ static __always_inline uint32_t cur_addr(void) {
          | ((uint32_t)(reg_pc & PC_ADDR) << 8)
          | reg_pb;
 }
-
-/*
-
-Instrumentation.
-
-The prefetch argument is sound but it is still an argument, so this counts what
-the machine actually does. Costs a few cycles of the ~47 in the budget; set
-MRM_INSTRUMENT to 0 once the numbers are believed.
-
-    n_slow          PA reads that took longer than MRM_SLOW_TICKS to serve.
-                    A cache hit is a handful of cycles and a miss is 550ns, so
-                    this is a direct count of reads that missed. THE NUMBER
-                    THAT MATTERS - if it stays at zero the scheme works.
-
-    n_unannounced   PA reads whose cache line was not the one most recently
-                    prefetched. The protocol-level version of the same question,
-                    and it catches software that reads without writing first.
-
-    gap_min         shortest observed interval from an address write to the
-                    read that followed it. The claim is ~3.4us at worst; if
-                    this drops near the 1065ns cost of a miss, the margin is
-                    gone.
-
-    pf_max          longest a prefetch blocked core 1. Should sit near the
-                    1065ns worst case from examples/xipbench.
-
-*/
-
-#ifndef MRM_INSTRUMENT
-#define MRM_INSTRUMENT 1
-#endif
-
-/*
-
-Port access capture.
-
-/IOR and /IOW reach this card undecoded, straight off the 8228 with no address
-pre-decoding anywhere between - so core 1 sees EVERY I/O cycle in the machine,
-not only the ones addressed to us. That makes the card a bus analyser for free:
-a bitmap of which port numbers were read and which were written says exactly
-what a piece of software is talking to.
-
-Useful when software does not behave and the module is only a suspect. It also
-answers a question specific to this design: the 8255's CS is A2 alone, so 128
-port numbers are ours, and a program probing for some other device at an A2-low
-port gets module data back rather than the floating FFh it would see with
-nothing fitted. Ports we answer are flagged with * in the output.
-
-Marked at the end of the loop, after the data is already on its way to the bus,
-so it adds nothing to the read latency.
-
-*/
-
-#ifndef MRM_PORT_LOG
-#define MRM_PORT_LOG 1
-#endif
-
-#if MRM_PORT_LOG
-static volatile uint8_t port_rd[32], port_wr[32];
-#define PORT_MARK(map, p) ((map)[(p) >> 3] |= (uint8_t)(1u << ((p) & 7)))
-
-/*
-The page selections, as written. Kept as a ring of the most recent ones rather
-than from the start, because the interesting part comes last: the menu loader
-pages across the whole module to fetch a program, and only then does the
-program itself start selecting pages. The tail is what lines up with an
-emulator's "Selected page N" trace.
-
-Raw values are stored, so the printout can show where the module's four bit
-counter folded a larger number - the mirroring that a 512KB module does and a
-1MB one does not.
-*/
-#define PAGE_LOG_LEN 64u                // power of two, for the ring wrap
-static volatile uint8_t  page_log[PAGE_LOG_LEN];
-static volatile uint32_t page_log_n;
-#endif
-
-#ifndef MRM_SLOW_TICKS
-#define MRM_SLOW_TICKS 40u          // 200ns at 200MHz, just under the budget
-#endif
-
-#if MRM_INSTRUMENT
-static volatile uint32_t n_slow, n_unannounced, gap_min = ~0u, pf_max;
-static uint32_t last_pf_tick;
-
-/*
-Counters are per session, zeroed by RES, with the outgoing values kept in
-snap_* so the session that just ended can still be reported. Without this every
-boot's signature probe piles onto the previous experiment's totals, and since
-getting back to the monitor to DUMP requires a reset, that happens constantly.
-*/
-static volatile uint32_t snap_rd, snap_wr, snap_rom, snap_bank;
-static volatile uint32_t snap_slow, snap_unann, snap_gap, snap_pf, snap_late;
-static volatile bool     have_snap;
-
-/*
-Where the first slow read happened, and how slow. A bare count says the scheme
-leaked without saying where, and with a real image the answer is the whole
-question - a menu seek behaves differently from a sequential load. Captured in
-a branch that should never be taken, so it costs nothing while slow stays 0.
-
-addr_max is the high water mark of the image actually touched. It answers "did
-this test exercise anything?", which matters when the interesting case is a
-program living near the end of a 512KB image.
-*/
-static volatile uint32_t slow_addr = ~0u, slow_ticks, addr_max;
-
-/*
-win_min and n_late exist because n_slow cannot see the failure that actually
-threatens this design.
-
-If a prefetch overruns the window, core 1 still finishes filling pf_buf and
-then answers the read from RAM - so the service time stays short, n_slow stays
-zero, and the byte goes onto the bus too late anyway. Invisible.
-
-    win_min   the whole window, prefetch START to read. gap_min measures only
-              what is left after the prefetch, so win_min is the budget and
-              pf_max is the spend. win_min - pf_max is the real margin.
-
-    n_late    prefetches that finished with a bus cycle already waiting in the
-              addr FIFO. Not fatal on its own - the FIFO is four deep and the
-              cycle may still be served in time - but it is the earliest sign
-              that the prefetch is no longer comfortably ahead of the machine.
-*/
-static volatile uint32_t win_min = ~0u, n_late;
-static uint32_t pf_start_tick;
-
-static __always_inline uint32_t sys_tick(void) { return systick_hw->cvr; }
-static __always_inline uint32_t since(uint32_t t) {
-    return (t - systick_hw->cvr) & 0x00FFFFFFu;
-}
-#endif
 
 static void __time_critical_func(resethandler)(bool asserted) {
     if (asserted) {
@@ -597,29 +467,6 @@ static void __time_critical_func(resethandler)(bool asserted) {
         pf_base  = ~0u;                 // window contents no longer relevant
         reset    = true;
 
-#if MRM_INSTRUMENT
-        snap_rd    = n_rd;      snap_wr    = n_wr;
-        snap_rom   = n_rom;     snap_bank  = n_bank;
-        snap_slow  = n_slow;    snap_unann = n_unannounced;
-        snap_gap   = gap_min;   snap_pf    = pf_max;
-        snap_late  = n_late;
-        have_snap  = true;
-
-        n_rd = n_wr = n_rom = n_bank = 0;
-        n_slow = n_unannounced = pf_max = 0;
-        gap_min = ~0u;
-        win_min = ~0u;
-        n_late = 0;
-        slow_addr = ~0u;
-        addr_max = 0;
-#endif
-#if MRM_PORT_LOG
-        for (uint32_t i = 0; i < 32; i++) {
-            port_rd[i] = 0;
-            port_wr[i] = 0;
-        }
-        page_log_n = 0;
-#endif
     }
 }
 
@@ -630,12 +477,6 @@ static void __time_critical_func(board)(void) {
 
     a2pico_resethandler(&resethandler);
 
-#if MRM_INSTRUMENT
-    // Core 1's own SysTick, free-running at the processor clock.
-    systick_hw->rvr = 0x00FFFFFF;
-    systick_hw->cvr = 0;
-    systick_hw->csr = 0x5;              // ENABLE | CLKSOURCE = processor
-#endif
 
     while (true) {
         uint32_t pico = a2pico_getaddr();
@@ -650,35 +491,8 @@ static void __time_critical_func(board)(void) {
 
                     // PC7 deliberately absent: it drives nothing on this module.
                     uint32_t a = cur_addr();
-#if MRM_INSTRUMENT
-                    uint32_t t0 = sys_tick();
-#endif
                     d = rom_byte(a);
                     a2pico_putdata(d);
-#if MRM_INSTRUMENT
-                    uint32_t svc = since(t0);
-                    if (svc > MRM_SLOW_TICKS) {
-                        n_slow++;
-                        if (slow_addr == ~0u) {     // keep the first one
-                            slow_addr  = a;
-                            slow_ticks = svc;
-                        }
-                    }
-                    if (a > addr_max) addr_max = a;
-
-                    if ((a & ~PF_MASK) != pf_base) {
-                        n_unannounced++;
-                    } else {
-                        // How much warning the prefetch actually had. Measured
-                        // to t0 rather than to now, so it excludes our own
-                        // service time.
-                        uint32_t gap = (last_pf_tick - t0) & 0x00FFFFFFu;
-                        if (gap < gap_min) gap_min = gap;
-
-                        uint32_t win = (pf_start_tick - t0) & 0x00FFFFFFu;
-                        if (win < win_min) win_min = win;
-                    }
-#endif
                     n_rom++;
 
                 } else {
@@ -694,8 +508,6 @@ static void __time_critical_func(board)(void) {
 
                     a2pico_putdata(d);
                 }
-
-                n_rd++;
             }
 
             // 6Fh is not read here. Nothing on the module drives the bus for
@@ -724,11 +536,6 @@ static void __time_critical_func(board)(void) {
                     reg_bank = page;
                 }
                 moved = true;
-                n_bank++;
-#if MRM_PORT_LOG
-                page_log[page_log_n & (PAGE_LOG_LEN - 1)] = (uint8_t)data;
-                page_log_n++;
-#endif
 
             } else if (IS_OURS(port)) {
 
@@ -761,46 +568,17 @@ static void __time_critical_func(board)(void) {
                 default:                            // PA is an input
                     break;
                 }
-                n_wr++;
             }
 
             if (moved) {
                 uint32_t a = cur_addr();
-#if MRM_INSTRUMENT
-                uint32_t t0 = sys_tick();
-#endif
                 rom_prefetch(a);
-#if MRM_INSTRUMENT
-                uint32_t pf = since(t0);
-                if (pf > pf_max) pf_max = pf;
-                pf_start_tick = t0;
-                last_pf_tick  = sys_tick();
-
-                // Did the read beat us to it while we were still filling?
-                if (!(pio0->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + SM_ADDR)))) {
-                    n_late++;
-                }
-#endif
             }
         }
 
-#if MRM_PORT_LOG
-        // Every I/O cycle in the machine, ours or not.
-        if (!(pico & IOR_BIT)) {
-            PORT_MARK(port_rd, port);
-        } else {
-            PORT_MARK(port_wr, port);
-        }
-#endif
     }
 }
 
-#if MRM_INSTRUMENT
-// SysTick ticks to nanoseconds. Core 1 clocks it at clk_sys, 200MHz here.
-static unsigned ns(uint32_t ticks) {
-    return (unsigned)(((uint64_t)ticks * 1000u) / (clock_get_hz(clk_sys) / 1000000u));
-}
-#endif
 
 /*
 
@@ -816,15 +594,6 @@ separated by more than SETTLE_MS now gets its own line.
 
 #define SETTLE_MS 150
 
-#if MRM_INSTRUMENT
-static void fmt_gap(char *buf, size_t n, uint32_t g) {
-    if (g == ~0u) {
-        snprintf(buf, n, "n/a");
-    } else {
-        snprintf(buf, n, "%u ns", ns(g));
-    }
-}
-#endif
 
 /*
 
@@ -836,96 +605,12 @@ since the first one is lost if nothing was listening at boot.
 */
 
 static void banner(void) {
-    printf("\nmrm: %u bytes, %u pages, page mask %02X (wraps every %u), head",
+    printf("\nMRM %u bytes, %u pages, page mask %02X\n",
            (unsigned)pmd_rom_size,
            (unsigned)((pmd_rom_size + PAGE_SIZE - 1) / PAGE_SIZE),
-           (unsigned)page_mask, (unsigned)page_mask + 1);
-    for (unsigned i = 0; i < 8 && i < pmd_rom_size; i++) {
-        printf(" %02X", pmd_rom[i]);
-    }
-    printf("\n");
+           (unsigned)page_mask);
 }
 
-#if MRM_PORT_LOG
-/*
-
-Dump the ports touched, flagging the ones this card answers - A2 low for the
-8255, plus 6Fh for the page register on writes. A * next to a port the software
-did not intend for us is the interesting case.
-
-Printed only when the set changes, so it appears once and then stays quiet.
-
-*/
-
-static uint8_t shadow_rd[32], shadow_wr[32];
-
-static void print_ports(const char *what, const volatile uint8_t *map,
-                        bool writing) {
-    printf("  ports %s:", what);
-
-    unsigned n = 0;
-    for (unsigned port = 0; port < 256; port++) {
-        if (!(map[port >> 3] & (1u << (port & 7)))) {
-            continue;
-        }
-        if (n && (n % 16) == 0) {
-            printf("\n              ");
-        }
-        bool ours = IS_OURS(port) || (writing && port == BANK_PORT);
-        printf(" %02X%s", port, ours ? "*" : " ");
-        n++;
-    }
-
-    printf(n ? "\n" : " none\n");
-}
-
-/*
-
-Print the page selections in the order they were written, for direct comparison
-against an emulator trace. A value the counter folded is shown as masked(raw) -
-so 14(1E) means the software asked for 30 and a 512KB module gives it page 14.
-
-*/
-
-static uint32_t page_log_shown = ~0u;
-
-static void print_pages(void) {
-    uint32_t total = page_log_n;
-    uint32_t show  = total < PAGE_LOG_LEN ? total : PAGE_LOG_LEN;
-    uint32_t first = total - show;
-
-    printf("  pages: %u write%s", (unsigned)total, total == 1 ? "" : "s");
-    if (show < total) {
-        printf(", last %u", (unsigned)show);
-    }
-    printf(":");
-
-    for (uint32_t i = 0; i < show; i++) {
-        uint8_t raw    = page_log[(first + i) & (PAGE_LOG_LEN - 1)];
-        uint8_t masked = raw & (uint8_t)page_mask;
-
-        if (i && (i % 16) == 0) {
-            printf("\n        ");
-        }
-        if (raw == masked) {
-            printf(" %u", masked);
-        } else {
-            printf(" %u(%02X)", masked, raw);
-        }
-    }
-
-    printf(total ? "\n" : " none\n");
-}
-
-static bool ports_changed(void) {
-    bool changed = false;
-    for (uint32_t i = 0; i < 32; i++) {
-        if (shadow_rd[i] != port_rd[i]) { shadow_rd[i] = port_rd[i]; changed = true; }
-        if (shadow_wr[i] != port_wr[i]) { shadow_wr[i] = port_wr[i]; changed = true; }
-    }
-    return changed;
-}
-#endif
 
 static void status(const char *tag) {
     uint8_t  pc   = reg_pc;
@@ -934,50 +619,10 @@ static void status(const char *tag) {
                   | ((uint32_t)(pc & PC_ADDR) << 8)
                   | reg_pb;
 
-    printf("%sROM %uK %u pages  cwr=%02X pb=%02X pc=%02X page=%02u  "
-           "addr=%05lX %s  rd=%u wr=%u rom=%u pgwr=%u\n",
+    printf("%sMRM %uK  page %02u  addr %05lX  reads %u\n",
            tag,
            (unsigned)(pmd_rom_size >> 10),
-           (unsigned)((pmd_rom_size + PAGE_SIZE - 1) / PAGE_SIZE),
-           reg_cwr, reg_pb, pc, bank,
-           (unsigned long)a, (a < pmd_rom_size) ? "in" : "OOR",
-           (unsigned)n_rd, (unsigned)n_wr,
-           (unsigned)n_rom, (unsigned)n_bank);
-
-#if MRM_INSTRUMENT
-    /*
-    slow is the verdict: PA reads that took longer than MRM_SLOW_TICKS, i.e.
-    reads that missed the XIP cache. Zero means every read was already resident
-    when the strobe arrived.
-
-    gap_min is the slack left AFTER the prefetch had finished - last_pf_tick is
-    taken once rom_prefetch() returns - so it is what remains, not the whole
-    window.
-    */
-    char gap[16], win[16];
-    fmt_gap(gap, sizeof gap, gap_min);
-    fmt_gap(win, sizeof win, win_min);
-    printf("  prefetch: slow=%u late=%u unannounced=%u  win_min=%s "
-           "pf_max=%u ns gap_min=%s  touched=%05lX\n",
-           (unsigned)n_slow, (unsigned)n_late, (unsigned)n_unannounced,
-           win, (unsigned)ns(pf_max), gap, (unsigned long)addr_max);
-
-    if (n_slow) {
-        printf("  ** FIRST SLOW READ at %05lX, %u ns **\n",
-               (unsigned long)slow_addr, (unsigned)ns(slow_ticks));
-    }
-#endif
-
-#if MRM_PORT_LOG
-    if (ports_changed()) {
-        print_ports("read   ", port_rd, false);
-        print_ports("written", port_wr, true);
-    }
-    if (page_log_n != page_log_shown) {
-        page_log_shown = page_log_n;
-        print_pages();
-    }
-#endif
+           bank, (unsigned long)a, (unsigned)n_rom);
 }
 
 int main(void) {
@@ -1018,10 +663,8 @@ int main(void) {
 
     while (true) {
 
-        /*
-        Counters only ever increase, so their sum is an exact change detector.
-        */
-        uint32_t sig = n_rd + n_wr + n_rom + n_bank;
+        // n_rom only ever increases, so it is an exact change detector.
+        uint32_t sig = n_rom;
         if (sig != last_sig) {
             last_sig = sig;
             settle   = make_timeout_time_ms(SETTLE_MS);
@@ -1047,20 +690,6 @@ int main(void) {
         if (reset) {
             reset = false;
             printf("  ** RESET **  page 0 selected\n");
-#if MRM_INSTRUMENT
-            if (have_snap) {
-                have_snap = false;
-                char gap[16];
-                fmt_gap(gap, sizeof gap, snap_gap);
-                printf("  session ended: rd=%u wr=%u rom=%u pgwr=%u | "
-                       "slow=%u late=%u unannounced=%u gap_min=%s pf_max=%u ns\n",
-                       (unsigned)snap_rd, (unsigned)snap_wr,
-                       (unsigned)snap_rom, (unsigned)snap_bank,
-                       (unsigned)snap_slow, (unsigned)snap_late,
-                       (unsigned)snap_unann, gap, (unsigned)ns(snap_pf));
-            }
-            last_sig = 0;
-#endif
         }
 
         /*

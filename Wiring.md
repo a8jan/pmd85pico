@@ -143,8 +143,8 @@ added to `/IOR` would eat it.
 ## /IOR arrives in two pieces
 
 Every I/O read strobe on this machine is chopped in half by the video circuit
-tri-stating the 8228 mid-cycle. Any device model must therefore tolerate reads
-being delivered twice — see the PLATFORM QUIRK block in
+tri-stating the 8228 mid-cycle. The library filters it out using FI2, so device
+models see one cycle per read — see the PLATFORM QUIRK block in
 [`pmd85pico.h`](pmd85pico.h) for the measurements and the mechanism.
 
 ## Notes for wiring
@@ -184,9 +184,10 @@ on.
 - **Tie GP20 (RES) low.** Pulls are disabled on it, and the `addr`, `read` and
   `write` state machines only start once the reset handler sees a low level or
   a falling edge. Left floating, the card looks dead.
-- **Set `BENCH_FI2` to 1** in `examples/fifo/main.c` and jumper **GP21 → GP1** to feed
-  the sync state machine a synthetic 2.048 MHz FI2. Set it back to 0 before
-  wiring K1 — GP21 becomes the SD chip select.
+- **Feed a synthetic FI2** by jumpering **GP21 → GP1** and driving GP21 from
+  `clock_gpio_init(GPIO_GPOUT0, CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_CLK_SYS,
+  97.65625f)` — 200 MHz / 97.65625 is exactly 2.048 MHz, the PMD 85's CPU
+  clock. Remove it before wiring K1; GP21 is the SD chip select.
 
 ## Sources
 

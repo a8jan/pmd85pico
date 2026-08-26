@@ -36,10 +36,10 @@ The image is `.incbin`'d into RAM rather than flash, because a cold flash read
 costs far more than the ~237ns an 8080 `IN` cycle allows. That caps the image at
 32KB here, which is the whole address space of a v3 module anyway.
 
-**No de-duplication is needed** here under any setting. Reads of PA are
-passive - the address was set by the two preceding writes - so both halves of
-the PMD 85's split read strobe return the same byte. This is exactly why the
-original module works on this machine.
+**No de-duplication is needed.** Reads of PA are passive — the address was set
+by the two preceding writes — which is exactly why the original module works on
+this machine. The library handles the split read strobe anyway; see the
+top-level [README](../../README.md).
 
 The Pico LED follows PC7, so it shows what that bit meant on real hardware: lit
 while the module is selected, dark once software writes 80h to disconnect it.

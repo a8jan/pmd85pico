@@ -41,11 +41,6 @@ endif()
 
 set_source_files_properties(rom.S PROPERTIES OBJECT_DEPENDS ${TERM_ROM})
 
-# Bisection switches - see the block at the top of main.c
-set(TERM_SERIAL 0 CACHE STRING "Enable the 3Eh/3Fh serial ports")
-set(TERM_DEDUP  0 CACHE STRING "Enable SysTick de-duplication of 3Fh reads")
-set(TERM_INSTR  0 CACHE STRING "Enable PA-path counters and timing")
-
 # Split-strobe handling. 0 = every read reaches core 1 twice and destructive
 # reads de-duplicate in software; 1 = PIO uses FI2 to fire on the runt only,
 # so core 1 sees one cycle per read and gets ~688ns instead of ~216ns.
@@ -54,9 +49,6 @@ set(PMD85_FI2_FILTER 1 CACHE STRING "Filter the split read strobe in PIO")
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
         ROM_FILE="${TERM_ROM}"
-        TERM_SERIAL=${TERM_SERIAL}
-        TERM_DEDUP=${TERM_DEDUP}
-        TERM_INSTR=${TERM_INSTR}
         PMD85_FI2_FILTER=${PMD85_FI2_FILTER})
 
 target_link_libraries(${PROJECT_NAME} PRIVATE

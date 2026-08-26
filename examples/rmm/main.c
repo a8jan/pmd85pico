@@ -59,6 +59,11 @@ not.
 
 #include <pmd85pico.h>
 
+#if !PMD85_FI2_FILTER
+#error "examples/rmm needs PMD85_FI2_FILTER. See examples/fifo-read-dedupe \
+for what a device model must do without it."
+#endif
+
 // 8255 register, from A1:A0
 #define REG_PA      0
 #define REG_PB      1

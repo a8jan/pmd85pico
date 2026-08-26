@@ -57,10 +57,8 @@ PMD85_FI2_FILTER, on by default, deals with it in the library: the runt is
 discarded in PIO on its FI2 phase and core 1 sees one cycle per read. Nothing
 in this file has to think about it, and the FIFO pop is just a pop.
 
-TERM_DEDUP is the fallback for when the filter is off - a SysTick timestamp
-that absorbs a repeat arriving within ~2us, gated on the previous bus cycle
-having been a read of this same port. Both conditions matter; see examples/fifo
-for why the timestamp alone is not enough.
+examples/fifo-read-dedupe shows what this file would have to do instead if the
+filter were off.
 
 Writes are never de-duplicated and never need to be: the examples/mrm soak
 counted exactly 65537 page writes and exactly 131073 address writes against an
@@ -90,6 +88,11 @@ quiesce core 1 while writing flash.
 
 #include <pmd85pico.h>
 
+#if !PMD85_FI2_FILTER
+#error "examples/term needs PMD85_FI2_FILTER. See examples/fifo-read-dedupe \
+for what a device model must do without it."
+#endif
+
 // ---- serial ports ----------------------------------------------------------
 
 #define PORT_DATA   0x3F
@@ -116,16 +119,12 @@ quiesce core 1 while writing flash.
 #define RING_MASK   (RING_SIZE - 1)
 
 // PC -> PMD 85. Core 0 produces, core 1 consumes.
-#if TERM_SERIAL
 static uint8_t           rx_buf[RING_SIZE];
 static volatile uint32_t rx_head, rx_tail;
-#endif
 
 // PMD 85 -> PC. Core 1 produces, core 0 consumes.
-#if TERM_SERIAL
 static uint8_t           tx_buf[RING_SIZE];
 static volatile uint32_t tx_head, tx_tail;
-#endif
 
 #define RX_USED()   (rx_head - rx_tail)
 #define TX_USED()   (tx_head - tx_tail)
@@ -184,17 +183,7 @@ rails and on v3 it steered the chip-select decoder, but on a Mega module it is
 NOT CONNECTED - so software written for a Mega may leave it set, and a faithful
 v1/v3 emulation like this one would blank every read.
 */
-static volatile uint32_t n_rom;
-#if TERM_INSTR
-static volatile uint32_t n_pa, n_off, n_oor;
-#endif
-static volatile uint32_t n_rd, n_wr;
-#if TERM_INSTR
-static volatile uint32_t n_slow;
-#endif
-#if TERM_SERIAL
 static volatile uint32_t n_in, n_out, n_dup;
-#endif
 static volatile bool     reset;
 
 // Off the critical path by construction: only ever called from a write or a
@@ -218,78 +207,17 @@ static void __time_critical_func(resethandler)(bool asserted) {
         reg_read[REG_PB] = 0;
         refresh_pa();
 
-#if TERM_SERIAL
         // Drop anything the PC sent that the machine never read. Only core 1
         // touches rx_tail, so this single store is safe against core 0.
         rx_tail = rx_head;
-#endif
 
         reset = true;
     }
 }
 
-/*
-
-BISECTED: the bus loop below is lifted verbatim from examples/rmm, which is
-known to work with this image. Ports 3Eh and 3Fh are switched off with
-TERM_SERIAL, so core 1 does exactly what rmm's core 1 does and nothing else.
-
-Core 0 is left alone - it still runs the USB polling loop. That is deliberate.
-Two things differ between rmm and term:
-
-    A  what core 1 does on the bus          <- now identical
-    B  what core 0 does in the background   <- still different
-
-so if the ROM still loads corrupted, B is the cause: core 0 executing from
-flash, streaming instruction fetches through the same 16KB XIP cache that
-core 1 depends on. If it loads correctly, the fault is somewhere in the serial
-handling that is now disabled.
-
-Restore with TERM_SERIAL 1.
-
-*/
-
-/*
-Three switches, so the thing that broke ROM loading can be found in single
-steps rather than guessed at. All off = the bus loop is examples/rmm verbatim,
-which is known good. Turn them on one at a time, in this order:
-
-    TERM_SERIAL  the 3Eh/3Fh decode itself. Two extra comparisons ahead of
-                 IS_OURS on every cycle, and - the part I would suspect first -
-                 core 1 now calls a2pico_putdata() for ports it previously
-                 ignored entirely.
-
-    TERM_DEDUP   SysTick timestamping of 3Fh reads. Needs SysTick enabled on
-                 core 1, which nothing else here does.
-
-    TERM_INSTR   the PA-path counters and slow-read timing. Reads a PPB
-                 register before the switch and increments counters after
-                 putdata.
-
-Whichever one flips ROM loading from reliable to corrupt is the culprit.
-*/
-#ifndef TERM_SERIAL
-#define TERM_SERIAL 0
-#endif
-
-#ifndef TERM_DEDUP
-#define TERM_DEDUP 0
-#endif
-
-#ifndef TERM_INSTR
-#define TERM_INSTR 0
-#endif
-
 // Core 1 owns the bus. Runs from RAM, never interrupted.
 static void __time_critical_func(board)(void) {
 
-#if TERM_SERIAL
-    uint8_t  dedup_byte = 0xFF;         // last byte handed to the 8080
-    uint32_t last_port  = ~0u;          // port of the previous bus cycle
-#endif
-#if TERM_DEDUP
-    uint32_t dedup_tick = 0;
-#endif
 
     reg_read[REG_CWR] = 0xFF;           // write only on a real 8255
     reg_read[REG_PB]  = reg_pb;
@@ -299,11 +227,6 @@ static void __time_critical_func(board)(void) {
 
     a2pico_resethandler(&resethandler);
 
-#if TERM_DEDUP
-    systick_hw->rvr = 0x00FFFFFF;
-    systick_hw->cvr = 0;
-    systick_hw->csr = 0x5;              // ENABLE | CLKSOURCE = processor
-#endif
 
     while (true) {
         uint32_t pico = a2pico_getaddr();
@@ -311,43 +234,16 @@ static void __time_critical_func(board)(void) {
 
         if (!(pico & IOR_BIT)) {                    // 8080 IN cycle
 
-#if TERM_SERIAL
             if (port == PORT_DATA) {
 
-#if TERM_DEDUP
-                /*
-                A repeat is only possible if the cycle immediately before this
-                one was also a DATA read. Without that test the timestamp is
-                meaningless: dedup_tick is written nowhere else, so during any
-                other traffic - a ROM transfer, say - it goes stale while the
-                24 bit SysTick counter free-runs and wraps every 83.9ms. The
-                difference then sweeps the whole range and dips below
-                DEDUP_TICKS periodically, suppressing perfectly good reads.
+                uint8_t b = 0xFF;                       // nothing waiting
 
-                The split strobe delivers its two halves ~687ns apart with no
-                other bus cycle in between, so "previous cycle" is exactly the
-                right question to ask.
-                */
-                uint32_t tick = systick_hw->cvr;
-                uint32_t dt   = (dedup_tick - tick) & 0x00FFFFFFu;
-                dedup_tick    = tick;
-
-                if (!PMD85_FI2_FILTER
-                    && last_port == PORT_DATA && dt < DEDUP_TICKS) {
-                    a2pico_putdata(dedup_byte);
-                    n_dup++;
-                } else
-#endif
-                {
-                    if (rx_head != rx_tail) {
-                        dedup_byte = rx_buf[rx_tail & RING_MASK];
-                        rx_tail++;
-                    } else {
-                        dedup_byte = 0xFF;
-                    }
-                    a2pico_putdata(dedup_byte);
-                    n_in++;
+                if (rx_head != rx_tail) {
+                    b = rx_buf[rx_tail & RING_MASK];
+                    rx_tail++;
                 }
+                a2pico_putdata(b);
+                n_in++;
 
             } else if (port == PORT_STAT) {
 
@@ -355,7 +251,6 @@ static void __time_critical_func(board)(void) {
                              | (TX_USED() < RING_SIZE ? ST_TXRDY : 0));
 
             } else
-#endif // TERM_SERIAL
             if (IS_OURS(port)) {
 
                 /*
@@ -363,23 +258,10 @@ static void __time_critical_func(board)(void) {
                 written. Mask, load, drive - nothing else stands between the
                 strobe and the data.
                 */
-#if TERM_INSTR
-                uint32_t t0 = systick_hw->cvr;
-#endif
                 a2pico_putdata(reg_read[port & 3]);
 
                 // ---- past the deadline; bookkeeping is free from here ----
-
-                n_rd++;
                 if ((port & 3) == REG_PA) {
-                    n_rom++;
-#if TERM_INSTR
-                    n_pa++;
-                    if (reg_pc & PC_OFF) n_off++;
-                    if (((t0 - systick_hw->cvr) & 0x00FFFFFFu) > 40u) {
-                        n_slow++;
-                    }
-#endif
                 }
             }
 
@@ -389,7 +271,6 @@ static void __time_critical_func(board)(void) {
             // FIFO is four deep and stale entries desynchronise later writes.
             uint32_t data = a2pico_getdata();
 
-#if TERM_SERIAL
             if (port == PORT_DATA) {
 
                 if (TX_USED() < RING_SIZE) {
@@ -403,7 +284,6 @@ static void __time_critical_func(board)(void) {
                 rx_tail = rx_head;                  // discard pending input
 
             } else
-#endif // TERM_SERIAL
             if (IS_OURS(port)) {
                 switch (port & 3) {
                 case REG_PB:
@@ -435,14 +315,8 @@ static void __time_critical_func(board)(void) {
                 default:                            // PA is an input
                     break;
                 }
-                n_wr++;
             }
         }
-
-#if TERM_SERIAL
-        // Last thing in the iteration, so it never delays a2pico_putdata().
-        last_port = port;
-#endif
     }
 }
 
@@ -478,7 +352,7 @@ Only absolute references, so it runs correctly wherever the monitor staged it.
 */
 
 static void banner(void) {
-    printf("\nterm: rom %u bytes, head", (unsigned)pmd_rom_size);
+    printf("\nTERM rom %u bytes, head", (unsigned)pmd_rom_size);
     for (unsigned i = 0; i < 12 && i < pmd_rom_size; i++) {
         printf(" %02X", pmd_rom[i]);
     }
@@ -536,7 +410,6 @@ int main(void) {
 
         if (connected) {
 
-#if TERM_SERIAL
             /*
             Send in one contiguous run rather than a byte at a time. fwrite
             reaches the USB driver as a single bulk call - the SDK's _write
@@ -569,25 +442,15 @@ int main(void) {
                 rx_buf[rx_head & RING_MASK] = (uint8_t)c;
                 rx_head++;
             }
-#endif
         }
 
         if (time_reached(next)) {
             next = make_timeout_time_ms(1000);
-#if TERM_SERIAL
-            printf("term: rx %u/%u tx %u/%u  usb %s  in=%u out=%u dup=%u\n",
-                   (unsigned)RX_USED(), RING_SIZE,
-                   (unsigned)TX_USED(), RING_SIZE,
+            printf("TERM usb %s  in=%u out=%u  rx %u/%u tx %u/%u\n",
                    connected ? "up" : "down",
-                   (unsigned)n_in, (unsigned)n_out, (unsigned)n_dup);
-#else
-            printf("term: serial OFF (bus loop is examples/rmm verbatim)  usb %s\n",
-                   connected ? "up" : "down");
-#endif
-
-            printf("  rom: rd=%u wr=%u served=%u  pb=%02X pc=%02X cwr=%02X\n",
-                   (unsigned)n_rd, (unsigned)n_wr, (unsigned)n_rom,
-                   reg_pb, reg_pc, reg_cwr);
+                   (unsigned)n_in, (unsigned)n_out,
+                   (unsigned)RX_USED(), RING_SIZE,
+                   (unsigned)TX_USED(), RING_SIZE);
         }
 
         if (reset) {
