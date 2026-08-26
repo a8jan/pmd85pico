@@ -19,8 +19,11 @@ target_sources(${PROJECT_NAME} PRIVATE
         )
 
 # The image to serve. Override with -DMRM_ROM=/path/to/image.bin
-set(MRM_ROM "${CMAKE_CURRENT_SOURCE_DIR}/rom.bin" CACHE FILEPATH
-        "Mega ROM Module image to embed")
+# Not a CACHE entry: a cached default is frozen at first configure, so
+# renaming the image would be silently ignored. -DMRM_ROM=... still works.
+if(NOT MRM_ROM)
+    set(MRM_ROM "${CMAKE_CURRENT_SOURCE_DIR}/rom.bin")
+endif()
 
 if(NOT EXISTS "${MRM_ROM}")
     message(FATAL_ERROR "ROM image not found: ${MRM_ROM}\n"

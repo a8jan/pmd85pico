@@ -1,0 +1,59 @@
+set(PROJECT_NAME pmd85pico_term)
+
+cmake_minimum_required(VERSION 3.13...3.27)
+include(pico_sdk_import.cmake)
+project(${PROJECT_NAME} C CXX ASM)
+pico_sdk_init()
+
+add_executable(${PROJECT_NAME})
+pico_add_extra_outputs(${PROJECT_NAME})
+
+pico_enable_stdio_uart(${PROJECT_NAME} 0)
+pico_enable_stdio_usb(${PROJECT_NAME} 1)
+
+add_subdirectory(../.. pmd85pico)
+
+target_sources(${PROJECT_NAME} PRIVATE
+        main.c
+        rom.S
+        )
+
+# The bootable module image. Override with -DTERM_ROM=/path/to/image
+# Not a CACHE entry: a cached default is frozen at first configure, so
+# renaming the image would be silently ignored. -DTERM_ROM=... still works.
+if(NOT TERM_ROM)
+    set(TERM_ROM "${CMAKE_CURRENT_SOURCE_DIR}/term.rmm")
+endif()
+
+if(NOT EXISTS "${TERM_ROM}")
+    message(FATAL_ERROR "ROM image not found: ${TERM_ROM}\n"
+            "tools/mkstub.py regenerates the placeholder.")
+endif()
+
+# The image is linked into RAM (see rom.S), and a v3 module is 32KB anyway.
+file(SIZE "${TERM_ROM}" TERM_ROM_SIZE)
+if(TERM_ROM_SIZE GREATER 32768)
+    message(WARNING "${TERM_ROM} is ${TERM_ROM_SIZE} bytes - a ROM module page "
+            "is 32768. Use examples/mrm for anything larger.")
+else()
+    message(STATUS "Terminal ROM image: ${TERM_ROM_SIZE} bytes")
+endif()
+
+set_source_files_properties(rom.S PROPERTIES OBJECT_DEPENDS ${TERM_ROM})
+
+# Bisection switches - see the block at the top of main.c
+set(TERM_SERIAL 0 CACHE STRING "Enable the 3Eh/3Fh serial ports")
+set(TERM_DEDUP  0 CACHE STRING "Enable SysTick de-duplication of 3Fh reads")
+set(TERM_INSTR  0 CACHE STRING "Enable PA-path counters and timing")
+
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+        ROM_FILE="${TERM_ROM}"
+        TERM_SERIAL=${TERM_SERIAL}
+        TERM_DEDUP=${TERM_DEDUP}
+        TERM_INSTR=${TERM_INSTR})
+
+target_link_libraries(${PROJECT_NAME} PRIVATE
+        pmd85pico
+        pico_multicore
+        pico_stdlib
+        )

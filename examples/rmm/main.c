@@ -74,6 +74,18 @@ not.
 extern const uint8_t  pmd_rom[];
 extern const uint32_t pmd_rom_size;
 
+/*
+RAM copies of the image parameters. pmd_rom_size lives in .rodata, so testing
+against it directly is a FLASH read on the critical path - and core 0 streams
+instruction fetches through the same 16KB XIP cache, so that line gets evicted
+and the read costs 550ns or more inside a 237ns budget. See examples/mrm,
+where the identical mistake produced 0.03%% corrupted bytes.
+
+Set before core 1 launches, so neither core can observe them half-initialised.
+*/
+static const uint8_t *rom_base;
+static uint32_t       rom_len;
+
 // 8255 state. Only core 1 writes these; core 0 reads them for the status line.
 static volatile uint8_t reg_pb;
 static volatile uint8_t reg_pc = PC_OFF;    // start disabled, as after reset
@@ -117,7 +129,7 @@ static void __time_critical_func(board)(void) {
                     } else {
                         uint32_t a = ((uint32_t)(reg_pc & PC_ADDR) << 8)
                                    | reg_pb;
-                        d = a < pmd_rom_size ? pmd_rom[a] : 0xFF;
+                        d = a < rom_len ? rom_base[a] : 0xFF;
                         n_rom++;
                     }
                     break;
@@ -175,6 +187,9 @@ static void __time_critical_func(board)(void) {
 
 int main(void) {
     set_sys_clock_khz(200000, false);
+
+    rom_base = pmd_rom;
+    rom_len  = pmd_rom_size;
 
     busctrl_hw->priority = BUSCTRL_BUS_PRIORITY_PROC1_BITS;
     multicore_launch_core1(board);

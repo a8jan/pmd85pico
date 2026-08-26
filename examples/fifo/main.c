@@ -176,6 +176,7 @@ drives a cached byte.
 
 static uint32_t rd_last_tick;   // core 1 only, no sharing
 static uint8_t  rd_last_byte;
+static uint32_t rd_last_port = ~0u;     // port of the previous bus cycle
 
 // Bumped once per ~1s worth of FI2 edges. Core 0 watches it change to tell
 // whether the PMD 85 clock is actually present.
@@ -254,11 +255,25 @@ static void __time_critical_func(board)(void) {
         if (!(pico & IOR_BIT)) {                // 8080 IN cycle
 
             if (port == PORT_DATA) {
+                /*
+                The elapsed time only means anything if the cycle immediately
+                before this one was also a DATA read. rd_last_tick is written
+                nowhere else, so any other traffic on the bus - and core 1 sees
+                every I/O cycle in the machine, not just ours - leaves it stale
+                while the 24 bit SysTick counter free-runs and wraps every
+                83.9ms. The difference then sweeps the whole range and dips
+                below DEDUP_TICKS periodically, eating good reads.
+
+                Harmless while the FIFO is empty, because a wrongly suppressed
+                read re-presents FFh and an empty FIFO returns FFh anyway -
+                which is exactly why this went unnoticed here and only showed
+                up in examples/term, where a ROM transfer shares the loop.
+                */
                 uint32_t tick = systick_hw->cvr;    // counts down
                 uint32_t dt   = (rd_last_tick - tick) & 0x00FFFFFFu;
                 rd_last_tick  = tick;
 
-                if (dt < DEDUP_TICKS) {
+                if (rd_last_port == PORT_DATA && dt < DEDUP_TICKS) {
                     // The /IOR runt and the real strobe of one access. Same
                     // byte again, and do not advance.
                     a2pico_putdata(rd_last_byte);
@@ -324,6 +339,9 @@ static void __time_critical_func(board)(void) {
                 tail = head;                    // one store, always consistent
             }
         }
+
+        // Last thing in the iteration, so it never delays a2pico_putdata().
+        rd_last_port = port;
     }
 }
 

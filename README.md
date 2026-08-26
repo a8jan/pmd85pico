@@ -65,6 +65,7 @@ Each has its own README.
 | [`fifo`](examples/fifo) | A 32KB FIFO behind two I/O ports. The simplest thing that proves a card is alive, and the one example that needs the split-strobe workaround. |
 | [`rmm`](examples/rmm) | ROM module emulation, v1 and v3 in one implementation. The PMD 85 boots from it. |
 | [`mrm`](examples/mrm) | Mega ROM Module - the v3 module plus a page register, serving 512KB images from flash. |
+| [`term`](examples/term) | A bootable ROM module and a serial port together: the module carries the 8080 program, the ports bridge it to a terminal on the PC. |
 | [`xipbench`](examples/xipbench) | Not a card. Measures flash read latency under the exact conditions the bus code runs in; the numbers that decided `mrm`'s design. |
 
 ## Flashing
