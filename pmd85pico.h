@@ -60,10 +60,10 @@ Note the inverted sense compared to the Apple II's R/W line: an 8080 read is
 
 /*
 
-PLATFORM QUIRK - read this before writing any device model.
+PLATFORM QUIRK - and how this library deals with it.
 
 The PMD 85 delivers every I/O read strobe in TWO pieces, so a single 8080 IN
-instruction arrives here as two separate bus cycles. Measured on a logic
+instruction reaches the bus as two separate cycles. Measured on a logic
 analyser at K1 with no card attached, so it is the machine's own behaviour:
 
     /IOR low 145ns  ->  high 542ns  ->  low 417ns
@@ -75,32 +75,79 @@ counters. While VIDEO is high the 8228 tri-states all of its control outputs,
 including /IOR, so one strobe is chopped in half. Total low time, 562ns, is a
 normal single strobe: the cycle is split, not stretched.
 
-Consequences:
+THE SPLIT IS PHASE-LOCKED TO FI2, and that is what makes it filterable. The
+video counter runs off the same 8224 timebase as FI2, so the chop always lands
+in the same place:
 
-- A READ MUST HAVE NO SIDE EFFECT, or the device model must de-duplicate.
-  Stock PMD 85 hardware is immune because every I/O read goes to an 8255 port,
-  which reads the same value however often you ask. The original ROM module is
-  immune for the same reason: its 8255A PA read is passive and the address is
-  set entirely by writes. This is also why reading a 16-bit 8253 counter as two
-  bytes from one port does not work on a PMD 85.
+    runt   falls with FI2 LOW,  low for ~125-146ns
+    gap    ~542ns
+    real   falls with FI2 HIGH, low for ~396ns   <- the 8080 samples this one
 
-- De-duplication cannot be done in PIO. The second, real strobe is only 417ns
-  and the 8080 needs data valid ~180ns before it ends, leaving ~237ns to
-  respond; a filter long enough to reject a 145ns runt would consume most of
-  that. It has to be done in the device model, by timestamp - see the FIFO
-  demo, which absorbs a repeat arriving within ~2us. Genuine consecutive IN
-  instructions are at least 10 T-states, ~4.9us, apart.
+Nine consecutive cycles on the analyser showed no exception, with FI2 stable
+for at least 42ns around the runt's falling edge against a 5ns PIO sample at
+200MHz. An examples/mrm soak then counted exactly 2 x 65536 read cycles for
+65536 reads, so every read on that machine is split.
 
-- BUSEN tri-states /IOW as well, so a write strobe could in principle be split
-  the same way, but the evidence so far says it is not. In one Mega ROM Module
-  session the card counted 102 PA read cycles for ~50 logical reads - doubled,
-  as above - while 17 consecutive writes to the page register at 6Fh arrived
-  exactly once each, matching the 8080 code byte for byte. A small sample and
-  not a proof, so a device model whose writes have side effects should still be
-  written to tolerate a repeat; but no workaround has yet been needed on the
-  write path, and the FIFO demo's de-duplication is only on reads.
+PMD85_FI2_FILTER (see below) uses that: the 'ior_fi2' state machine raises
+IRQ_ADDR on the runt only, and 'read_fi2' holds the byte until the real strobe
+falls. With it enabled the device model sees ONE cycle per read and needs to
+know nothing about any of this - which is the point. Destructive reads become
+ordinary reads.
+
+With it disabled, both halves reach core 1 and the old rules apply:
+
+- A READ MUST HAVE NO SIDE EFFECT, or the device model must de-duplicate by
+  timestamp. Stock PMD 85 hardware is immune because every I/O read goes to an
+  8255 port, which reads the same value however often you ask. This is also why
+  reading a 16-bit 8253 counter as two bytes from one port does not work on a
+  PMD 85.
+
+- De-duplication in software is easy to get subtly wrong. Core 1 sees every I/O
+  cycle in the machine, not just its own ports, so any "was this a repeat"
+  state must be explicit about which port it belongs to. A timestamp alone is
+  not enough: its reference goes stale during traffic to other ports while the
+  24-bit SysTick counter wraps every 83.9ms, and good reads then get eaten.
+
+WRITES ARE NOT SPLIT. BUSEN tri-states /IOW as well, so in principle they could
+be, but the evidence is now substantial: the same soak counted exactly 65537
+page-register writes and exactly 131073 address writes against an 8080 program
+that performed exactly those numbers. Nothing on the write path needs a
+workaround, and PMD85_FI2_FILTER does not touch it.
+
+All of the above was measured on a PMD 85-2A. A -1 or a -3 may chop
+differently, or not at all, which is why the filter is a build option and the
+unfiltered path is still supported.
 
 */
+
+/*
+
+PMD85_FI2_FILTER - default ON.
+
+    1  'ior_fi2' raises IRQ_ADDR on the runt only and 'read_fi2' holds the byte
+       until the real strobe falls. The device model sees ONE cycle per read,
+       destructive reads need no de-duplication, and core 1 gets the runt plus
+       the gap - about 688ns - to produce its byte instead of ~216ns.
+
+    0  both halves reach core 1, as they did before this existed. A destructive
+       read must then de-duplicate in software; examples/fifo shows how, and
+       the PLATFORM QUIRK block above says why that is harder than it looks.
+
+Validated on a PMD 85-2A: an examples/mrm soak of 65536 verified reads at
+random addresses across 65537 page switches reported zero mismatches, with the
+read-cycle count exactly halved (131072 -> 65536) and the write counts exactly
+unchanged. examples/term then ran a destructive serial port with no software
+de-duplication at all, passing a large paste in both directions.
+
+Set to 0 if the split ever turns out to be different on other hardware - the
+phase relationship is a property of the video counter chain, and only the -2A
+has been measured.
+
+*/
+
+#ifndef PMD85_FI2_FILTER
+#define PMD85_FI2_FILTER 1
+#endif
 
 // GPIO for the /INT line towards the 8080 - kept named GPIO_IRQ to match the
 // upstream A2Pico naming.

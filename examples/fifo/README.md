@@ -24,15 +24,21 @@ Free-running `head` and `tail` indices into a 32KB buffer: empty is
 `head == tail`, full is `head - tail == FIFO_SIZE`, and clearing is the single
 store `tail = head`. No locks, because only core 1 ever writes them.
 
-The one piece of real complexity is **de-duplication**. The PMD 85 delivers
-every I/O read strobe twice - see the PLATFORM QUIRK block in
-[`pmd85pico.h`](../../pmd85pico.h) - and a FIFO pop is destructive, so a naive
-implementation loses every other byte. Core 1 timestamps reads with SysTick and
-absorbs a repeat arriving within ~2us; genuine consecutive `IN` instructions are
-at least 10 T-states, ~4.9us, apart.
+With `PMD85_FI2_FILTER` on — the default — a pop is just a pop. The PMD 85
+delivers every read strobe twice, and a FIFO pop is destructive, but the
+library discards the runt in PIO before it ever reaches core 1. See the
+PLATFORM QUIRK block in [`pmd85pico.h`](../../pmd85pico.h).
 
-That is the only example that needs the workaround. The ROM module emulations
-are immune because their reads are passive.
+With the filter off, this example is where the software fallback lives: a
+SysTick timestamp absorbs a repeat arriving within ~2 µs, gated on the previous
+bus cycle having been a read of this same port. **Both conditions are needed** —
+core 1 sees every I/O cycle in the machine, so a timestamp alone goes stale
+during traffic to other ports while the 24-bit counter wraps every 83.9 ms, and
+good reads get eaten. That bug was real, and hid here for a long time because a
+wrongly suppressed read re-presents FFh and an empty FIFO returns FFh anyway.
+
+The ROM module emulations never needed either mechanism - their reads are
+passive, so asking twice was always harmless.
 
 ## Ports
 

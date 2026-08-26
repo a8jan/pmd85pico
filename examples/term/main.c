@@ -47,22 +47,24 @@ into bits 6 and 7 so a single BIT lands them in V and N. Same idea - put the
 flags where the CPU can reach them cheaply - but matching the emulator wins
 where the two disagree.
 
-THE SPLIT STROBE, AND WHERE IT MATTERS
+THE SPLIT STROBE
 
 The PMD 85 delivers every read strobe twice - see the PLATFORM QUIRK block in
-pmd85pico.h. That is harmless for a status read and for the module's PA reads,
-because both are passive: ask twice, get the same answer. It is NOT harmless
-for IN 3Fh, which consumes a byte, so that one path timestamps reads with
-SysTick and absorbs a repeat arriving within ~2us. Genuine consecutive IN
-instructions are at least 10 T-states, about 5us, apart.
+pmd85pico.h - which matters here because IN 3Fh CONSUMES a byte. Read it twice
+and a character disappears from the stream.
 
-Only the data read needs it. The timestamp is updated solely in that branch, so
-a status poll in between never interferes.
+PMD85_FI2_FILTER, on by default, deals with it in the library: the runt is
+discarded in PIO on its FI2 phase and core 1 sees one cycle per read. Nothing
+in this file has to think about it, and the FIFO pop is just a pop.
 
-Writes are not de-duplicated, and the evidence says they need not be: the
-examples/mrm soak counted 65536 page writes and 131073 address writes against
-an 8080 program that performed exactly those numbers. If writes were ever split
-the counts would have been inflated.
+TERM_DEDUP is the fallback for when the filter is off - a SysTick timestamp
+that absorbs a repeat arriving within ~2us, gated on the previous bus cycle
+having been a read of this same port. Both conditions matter; see examples/fifo
+for why the timestamp alone is not enough.
+
+Writes are never de-duplicated and never need to be: the examples/mrm soak
+counted exactly 65537 page writes and exactly 131073 address writes against an
+8080 program that performed exactly those numbers.
 
 BUFFERING
 
@@ -330,7 +332,8 @@ static void __time_critical_func(board)(void) {
                 uint32_t dt   = (dedup_tick - tick) & 0x00FFFFFFu;
                 dedup_tick    = tick;
 
-                if (last_port == PORT_DATA && dt < DEDUP_TICKS) {
+                if (!PMD85_FI2_FILTER
+                    && last_port == PORT_DATA && dt < DEDUP_TICKS) {
                     a2pico_putdata(dedup_byte);
                     n_dup++;
                 } else

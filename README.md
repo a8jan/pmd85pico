@@ -131,12 +131,23 @@ counters. While VIDEO is high the 8228 tri-states its control outputs, including
 /IOR, so one strobe is chopped in half. The total low time, 562ns, is a normal
 single strobe: the cycle is split, not stretched.
 
-So **a read must have no side effect**, or the device model must de-duplicate.
-Stock PMD 85 hardware is immune because every I/O read goes to an 8255 port,
-which returns the same value however often you ask - and this is also why
-reading a 16-bit 8253 counter as two bytes from one port does not work on a PMD
-85. Writes appear not to be split; see the PLATFORM QUIRK block in
-[`pmd85pico.h`](pmd85pico.h) for the evidence.
+**The library handles this, so device models do not have to.** The split is
+phase-locked to FI2 — the video counter runs off the same 8224 timebase — so
+the runt always falls with FI2 low and the real strobe with FI2 high. The
+`ior_fi2` state machine triggers on the runt only and `read_fi2` holds the byte
+until the real strobe, giving one bus cycle per read *and* about 688 ns to
+produce the byte instead of 216 ns.
+
+That is `PMD85_FI2_FILTER`, on by default. Set it to 0 and both halves reach
+core 1 as they used to, in which case **a read must have no side effect** or
+the device model must de-duplicate in software — see [`fifo`](examples/fifo),
+which shows how and why it is easy to get wrong.
+
+Stock PMD 85 hardware was always immune because every I/O read goes to an 8255
+port, which returns the same value however often you ask. This is also why
+reading a 16-bit 8253 counter as two bytes from one port does not work on a
+PMD 85. Writes are never split; see the PLATFORM QUIRK block in
+[`pmd85pico.h`](pmd85pico.h) for the evidence and the measurements.
 
 The read budget that falls out of the 8080/8228 timing is about **237ns** from
 /IOR falling to data needed on the bus - not more relaxed than the Apple II, as

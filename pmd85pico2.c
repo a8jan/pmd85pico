@@ -191,9 +191,15 @@ void a2pico_init(void) {
     a2_sm[SM_ADDR].config = addr_program_get_default_config(a2_sm[SM_ADDR].offset);
     addr_program_set_config(&a2_sm[SM_ADDR].config);
 
+#if PMD85_FI2_FILTER
+    a2_sm[SM_READ].offset = pio_add_program(pio0, &read_fi2_program);
+    a2_sm[SM_READ].config = read_fi2_program_get_default_config(a2_sm[SM_READ].offset);
+    read_fi2_program_set_config(&a2_sm[SM_READ].config);
+#else
     a2_sm[SM_READ].offset = pio_add_program(pio0, &read_program);
     a2_sm[SM_READ].config = read_program_get_default_config(a2_sm[SM_READ].offset);
     read_program_set_config(&a2_sm[SM_READ].config);
+#endif
 
     a2_sm[SM_WRITE].offset = pio_add_program(pio0, &write_program);
     a2_sm[SM_WRITE].config = write_program_get_default_config(a2_sm[SM_WRITE].offset);
@@ -210,9 +216,15 @@ void a2pico_init(void) {
     uint          offset;
     pio_sm_config config;
 
+#if PMD85_FI2_FILTER
+    offset = pio_add_program(pio1, &ior_fi2_program);
+    config = ior_fi2_program_get_default_config(offset);
+    ior_fi2_program_set_config(&config);
+#else
     offset = pio_add_program(pio1, &ior_program);
     config = ior_program_get_default_config(offset);
     ior_program_set_config(&config);
+#endif
     pio_sm_init(pio1, SM_IOR, offset, &config);
 
     offset = pio_add_program(pio1, &iow_program);

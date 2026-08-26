@@ -222,6 +222,75 @@ static inline void read_program_set_config(pio_sm_config *c) {
 
 ///////////////////////////////////////////////////////////////////////////////
 
+.program read_fi2
+
+/*
+
+Companion to 'ior_fi2'. The byte arrives early - core 1 produced it during the
+runt - and this holds it until the strobe the 8080 actually samples.
+
+    pull                    the byte, cooked during the runt
+    wait 1 gpio IOR         let the runt finish (returns at once if it already has)
+    wait 0 gpio IOR         a falling edge
+    jmp pin drive           FI2 high => the real strobe; drive
+                            FI2 low  => another runt; wait it out and look again
+
+Checking FI2 at the falling edge rather than assuming the next fall is the
+right one is what keeps this self-correcting. If core 1 were ever so late that
+the real strobe had already passed, this waits for the NEXT real strobe instead
+of drifting a cycle behind for ever - one wrong byte rather than permanent
+corruption.
+
+'jmp pin' is FI2 here, not /IOR, so the stale-byte guard of the unfiltered
+'read' is gone. It is not needed: with 'ior_fi2' a byte only ever reaches the
+TX FIFO because a runt was seen, and a real strobe always follows.
+
+*/
+
+.wrap_target
+
+entry:
+    pull block                  // pull data into OSR, block on empty FIFO
+
+    wait 1 gpio GPIO_IOR        // let the runt end, if it has not already
+
+recheck:
+    wait 0 gpio GPIO_IOR        // a falling edge
+
+    jmp pin drive               // FI2 high => the strobe the 8080 samples
+
+    wait 1 gpio GPIO_IOR        // a runt; wait it out
+
+    jmp recheck                 // and look for the next fall
+
+drive:
+    out pins, SIZE_DATA         // shift OSR out to D0-D7
+
+    mov pindirs, ~null          // enable output of D0-D7
+
+    wait 1 gpio GPIO_IOR        // wait for /IOR to rise
+
+    mov pindirs, null           // disable output of D0-D7
+
+.wrap
+
+% c-sdk {
+static inline void read_fi2_program_set_config(pio_sm_config *c) {
+
+    // out_base:        GPIO_DATA
+    // out_count:       SIZE_DATA
+    sm_config_set_out_pins(c, GPIO_DATA, SIZE_DATA);
+
+    // shift_right:     true
+    // autopull:        false
+    // pull_threshold:  SIZE_DATA
+    sm_config_set_out_shift(c, true, false, SIZE_DATA);
+
+    // pin:             GPIO_FI2   -- the real strobe falls with FI2 high
+    sm_config_set_jmp_pin(c, GPIO_FI2);
+}
+%}
+
 .program sync
 
     pull block                  // pull data into OSR, block on empty FIFO
@@ -282,6 +351,67 @@ static inline void ior_program_set_config(pio_sm_config *c) {
 %}
 
 ///////////////////////////////////////////////////////////////////////////////
+
+.program ior_fi2
+
+/*
+
+FI2-filtered variant of 'ior'. Raises IRQ_ADDR on the RUNT only, so core 1 is
+handed the cycle ~688ns before the strobe the 8080 actually samples.
+
+Every I/O read on this machine arrives in two pieces - see the PLATFORM QUIRK
+block in pmd85pico.h - and the split is phase-locked to FI2, because the video
+counter that drives the 8228's BUSEN is clocked from the same 8224 timebase:
+
+    runt   falls with FI2 LOW,  low for ~125-146ns
+    gap    ~542ns
+    real   falls with FI2 HIGH, low for ~396ns    <- the 8080 samples this one
+
+Measured on a logic analyser at 48MHz, and corroborated at scale: an
+examples/mrm soak counted exactly 2 x 65536 read cycles for 65536 reads, so
+every one of them was split. FI2 is stable for at least 42ns either side of the
+runt's falling edge, against a 5ns PIO sample at 200MHz.
+
+Firing on the runt turns the quirk from a nuisance into a head start: the
+device model gets the whole runt plus the gap to produce its byte, and the
+'read_fi2' state machine holds it until the real strobe falls.
+
+*/
+
+top:
+    wait 0 gpio GPIO_IOR        // a falling edge
+
+    mov osr, pins               // sample; bit 0 is FI2 (in_base = GPIO_FI2)
+
+    out x, 1
+
+    jmp !x fire                 // FI2 low  => the runt, trigger on it
+
+    jmp recheck                 // FI2 high => the second half, already fired
+
+fire:
+    irq prev set IRQ_ADDR       // set 'addr' IRQ on previous PIO block
+
+recheck:
+    wait 1 gpio GPIO_IOR [STRB_SETTLE]  // provisional rise, then settle
+
+    jmp pin top                 // still high => genuine, arm for the next fall
+
+    jmp recheck                 // glitch => keep waiting for the real rise
+
+% c-sdk {
+static inline void ior_fi2_program_set_config(pio_sm_config *c) {
+
+    // pin:             GPIO_IOR   (for the rising-edge debounce)
+    sm_config_set_jmp_pin(c, GPIO_IOR);
+
+    // in_base:         GPIO_FI2   so 'mov osr, pins' puts FI2 in bit 0
+    sm_config_set_in_pins(c, GPIO_FI2);
+
+    // shift_right:     true       so 'out x, 1' takes that bit 0
+    sm_config_set_out_shift(c, true, false, 32);
+}
+%}
 
 .program iow
 

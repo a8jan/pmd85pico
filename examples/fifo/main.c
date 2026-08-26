@@ -156,19 +156,21 @@ also explains a piece of PMD 85 folklore: reading a 16-bit timer as two bytes
 from one port does not work. The original ROM module is immune only because
 its 8255A PA read has no side effect - the address is set purely by writes.
 
-Filtering the runt in PIO is not an option. The real strobe is only 417ns, and
-the 8080 needs data valid ~180ns before it ends, leaving ~237ns to respond. A
-filter long enough to reject 145ns would eat most of that.
+PMD85_FI2_FILTER, which is on by default, makes all of this go away: the runt
+is discarded in PIO on its FI2 phase, so a pop is just a pop. Everything below
+is the fallback for when it is off.
 
-So the runt is absorbed here instead: a second capture arriving within
-DEDUP_TICKS of the previous one is treated as the same access - it re-presents
-the same byte and does not advance the FIFO. The genuine gap between two IN
-instructions is at least 10 T-states, ~4.9us, against the runt's ~0.7us, so
-the two cases are never confused.
+The runt is then absorbed here instead: a second capture arriving within
+DEDUP_TICKS of the previous one, AND immediately after another read of this
+same port, is treated as the same access - it re-presents the same byte and
+does not advance the FIFO. The genuine gap between two IN instructions is at
+least 10 T-states, ~4.9us, against the runt's ~0.7us.
 
-Note this makes the fast path the one that matters: the runt takes the slow
-branch, and the real strobe - the one the 8080 actually samples - just re-
-drives a cached byte.
+Both conditions are needed. Core 1 sees every I/O cycle in the machine, so a
+timestamp on its own goes stale during traffic to other ports while the 24-bit
+SysTick counter wraps every 83.9ms - and good reads then get eaten. That bug
+was real, and invisible here for a long time because a wrongly suppressed read
+re-presents FFh and an empty FIFO returns FFh anyway.
 
 */
 
@@ -273,7 +275,12 @@ static void __time_critical_func(board)(void) {
                 uint32_t dt   = (rd_last_tick - tick) & 0x00FFFFFFu;
                 rd_last_tick  = tick;
 
-                if (rd_last_port == PORT_DATA && dt < DEDUP_TICKS) {
+                /*
+                Only reachable with PMD85_FI2_FILTER off. Written as a runtime
+                condition rather than #if so both paths keep compiling.
+                */
+                if (!PMD85_FI2_FILTER
+                    && rd_last_port == PORT_DATA && dt < DEDUP_TICKS) {
                     // The /IOR runt and the real strobe of one access. Same
                     // byte again, and do not advance.
                     a2pico_putdata(rd_last_byte);

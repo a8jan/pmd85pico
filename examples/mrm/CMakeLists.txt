@@ -55,10 +55,17 @@ set(MRM_INSTRUMENT 1 CACHE STRING "Count prefetch misses on the bus path")
 # what misbehaving software is actually talking to.
 set(MRM_PORT_LOG 1 CACHE STRING "Capture every I/O port touched")
 
+# Split-strobe handling. 0 = every read reaches core 1 twice and destructive
+# reads de-duplicate in software; 1 = PIO uses FI2 to fire on the runt only,
+# so core 1 sees one cycle per read and gets ~688ns instead of ~216ns.
+# See the PMD85_FI2_FILTER block in pmd85pico.h.
+set(PMD85_FI2_FILTER 1 CACHE STRING "Filter the split read strobe in PIO")
+
 target_compile_definitions(${PROJECT_NAME} PRIVATE
         ROM_FILE="${MRM_ROM}"
         MRM_INSTRUMENT=${MRM_INSTRUMENT}
-        MRM_PORT_LOG=${MRM_PORT_LOG})
+        MRM_PORT_LOG=${MRM_PORT_LOG}
+        PMD85_FI2_FILTER=${PMD85_FI2_FILTER})
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
         pmd85pico

@@ -53,21 +53,27 @@ bits 6 and 7 so a single `BIT` drops them into V and N — put the flags where
 the CPU can reach them cheaply, and let the device model do the shifting. Same
 idea, but matching the emulator wins where the two disagree.
 
-## Where the split strobe matters
+## The split strobe
 
-The PMD 85 delivers every read strobe twice. That is harmless for the status
-port and for the module's `PA` reads, because both are **passive** — ask twice,
-get the same answer.
+The PMD 85 delivers every read strobe twice. Harmless for the status port and
+for the module's `PA` reads, which are **passive** — ask twice, get the same
+answer. Not harmless for `IN 3Fh`, which **consumes** a byte: read it twice and
+a character vanishes from the stream.
 
-It is not harmless for `IN 3Fh`, which **consumes** a byte. That path timestamps
-reads with SysTick and absorbs a repeat arriving within ~2 µs; two genuine `IN`
-instructions are at least 10 T-states, about 5 µs, apart. The timestamp is
-updated *only* in that branch, so polling the status port in between never
-shortens the interval and eats a real read.
+**`PMD85_FI2_FILTER` handles it in the library**, and is on by default. The
+runt is discarded in PIO on its FI2 phase, core 1 sees one cycle per read, and
+the pop is just a pop. Verified by pasting a large block through a full buffer
+in both directions with `TERM_DEDUP=0` — no characters lost, doubled or
+corrupted.
 
-Writes are not de-duplicated, and the [`mrm`](../mrm) soak is the evidence: it
-counted 65536 page writes and 131073 address writes against an 8080 program
-that performed exactly those numbers. Split writes would have inflated both.
+`TERM_DEDUP` is the software fallback for when the filter is off: a SysTick
+timestamp absorbing a repeat within ~2 µs, gated on the previous bus cycle
+having been a read of this same port. See [`fifo`](../fifo) for why both
+conditions are needed.
+
+Writes are never split, and the [`mrm`](../mrm) soak is the evidence: exactly
+65537 page writes and exactly 131073 address writes against an 8080 program
+that performed exactly those numbers.
 
 ## Buffering and flow control
 
@@ -153,6 +159,8 @@ the header format in code.
 term: rx 0/4096 tx 0/4096  usb up  in=0 out=0 rom=0 dup=0
 ```
 
-`dup` counts read strobes absorbed by the de-duplication — it should track
-`in` closely, since the machine delivers every read twice. The LED follows the
-USB connection.
+`dup` counts read strobes absorbed by the software de-duplication. With
+`PMD85_FI2_FILTER` on it stays at **zero** — there is nothing to absorb, since
+the runt never reaches core 1. With the filter off it should track `in`
+closely, the machine delivering every read twice. The LED follows the USB
+connection.
