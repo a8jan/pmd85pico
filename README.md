@@ -38,19 +38,17 @@ doing, which makes it useful as a bus analyser.
 
 ## Hardware
 
-There is no PCB. A Pico 2 wired to K1 with 21 signals is the whole card:
+There is no PCB at the moment. A Pico 2 wired to K1 with 21 signals is the whole card:
 
 * all bus signals sit on GP0-GP20, which are 5V tolerant, so **no level shifters
   anywhere**
-* GP26-28 are the ADC pins and are *not* 5V tolerant, so they are reserved for a
-  3.3V SD card
+* GP26-28 are the ADC pins and are *not* 5V tolerant, so they are reserved for future use
+ (3.3V SD card)
 * power comes from K1's +5V through a Schottky diode into VSYS
 
-Two things are not optional. **RES needs an RC filter**, 1k in series and 100nF
+**RES needs an RC filter**, 1k in series and 100nF
 to ground: without it the line picks up enough interference that switching on a
-nearby CRT injects false resets. And **K1's pin order is not sequential** - D0
-is pin 15 and D7 is pin 1, the address lines are scattered, and A5 sits alone on
-the odd row.
+nearby CRT injects false resets.
 
 [`Wiring.md`](Wiring.md) has the full pin map in both connector order and GPIO
 order, the power details, and every signal polarity verified against the

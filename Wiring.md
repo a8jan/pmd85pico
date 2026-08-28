@@ -21,9 +21,10 @@ Relative to the card:
 
 ## K1 connector layout
 
-Rows are ordered to match the physical connector: **odd pins 1–29 in one row,
-even pins 2–30 in the other, with pin 29/30 at the top and pin 1/2 at the
-bottom.** Each table row is one facing pair.
+Pin order matches the physical connector: odd pins 1–29 in one row on K1, even
+pins 2–30 in the other, with pin 1 at the bottom right when facing the PMD 85.
+Rotate the table below counter-clockwise to line it up with K1 on the machine:
+29/30 goes to the left, and 1/2 to the right.
 
 | K1 | Signal | Dir | GPIO | Pico | ⋮ | K1 | Signal | Dir | GPIO | Pico |
 |--:|:--|:--:|--:|--:|:--:|--:|:--|:--:|--:|--:|
@@ -49,11 +50,9 @@ Three things this view makes obvious:
   GP10 — also contiguous. The whole data bus is a single clean ribbon run.
 - **Pins 23–30 carry no signal wires at all**, in both rows: power, ground and
   the two unused bias rails.
-- **A5 on pin 21 is the anomaly.** Every other address line is on the even row
-  (8, 10, 12, 14, 16, 18, 20); A5 alone sits on the odd row, between `/IOW` and
-  `+12V`. Confirmed in both the mainboard and the ROM module schematics, so it
-  is real and not a drawing error — and it is the wire most likely to be placed
-  from memory and got wrong.
+- **A5 on pin 21 is the anomaly.** Every other address line is on the even pin
+  (8, 10, 12, 14, 16, 18, 20); A5 alone sits on the odd pin, between `/IOW` and
+  `+12V`.
 
 ## Sorted by GPIO
 
