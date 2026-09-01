@@ -55,16 +55,22 @@ set(ROMLOAD_VERBOSE 0 CACHE STRING "Print status to the CDC port (breaks transpa
 # implementation; change them only to match a different server.
 #   BLOCK  bytes per OP_READ. The server answers with exactly this many.
 #   DRIVE  the device slot the ROM image is mounted on.
-# The loaded image lives in a RAM buffer of BLOCK bytes, so raising BLOCK
-# costs that much SRAM permanently.
+# BLOCK is also the ROM module page size, so it should stay 32768.
 set(ROMLOAD_BLOCK 32768 CACHE STRING "DriveWire block size in bytes")
 set(ROMLOAD_DRIVE 3     CACHE STRING "DriveWire device slot carrying the ROM image")
+
+# How many 32KB pages can hold real content at once. Pages that are entirely
+# one byte cost nothing, so a 512KB MegaROM fits as long as no more than this
+# many of its sixteen pages have content in them. Raising it past what SRAM
+# holds fails at link time.
+set(ROMLOAD_SLOTS 12 CACHE STRING "RAM slots for pages with content")
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
         ROM_FILE="${ROMLOAD_ROM}"
         ROMLOAD_VERBOSE=${ROMLOAD_VERBOSE}
         ROMLOAD_BLOCK=${ROMLOAD_BLOCK}
         ROMLOAD_DRIVE=${ROMLOAD_DRIVE}
+        ROMLOAD_SLOTS=${ROMLOAD_SLOTS}
         PMD85_FI2_FILTER=${PMD85_FI2_FILTER})
 
 target_link_libraries(${PROJECT_NAME} PRIVATE

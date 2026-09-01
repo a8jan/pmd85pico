@@ -9,25 +9,6 @@ the byte stream as it passes and recognises one DriveWire command in it - the
 one that mounts a ROM image. When it sees that command it fetches the image
 over the same connection and swaps it in underneath core 1.
 
-Why this needs the card's help at all: a DriveWire disk image is served on
-demand, so a dumb pipe carries it fine. A ROM module is not - its content has
-to be in the card BEFORE the 8080 reads it, because the 8080 reads it as
-memory rather than as a device. There is no request to forward, so something
-on this side has to go and fetch it.
-
-This mirrors BeckerPort in the PMD 85 emulator, which does the same thing
-against a TCP socket. The loader itself is documented where it lives, further
-down.
-
-Console output is off by default, because with USB CDC as the transport
-anything printed is INJECTED INTO THE BYTE STREAM: a banner lands in the
-middle of whatever the PMD 85 is sending, which is noise to a terminal and
-corruption to anything carrying data. ROMLOAD_VERBOSE turns it back on for
-bring-up. Use examples/term if you just want to watch the card work.
-
-There is no framing. Bytes in, bytes out, in both directions. Framing can be
-added later without changing anything below.
-
     IN  3Eh     status
     IN  3Fh     read a byte received from the PC
     OUT 3Fh     send a byte to the PC
@@ -35,54 +16,10 @@ added later without changing anything below.
 
     F8h-FBh     the ROM module's 8255A (mirrored on every port with A2 low)
 
-3Eh and 3Fh both have A2 HIGH, so they fall outside the 8255's chip select and
-the two halves cannot collide. That is not luck - every documented PMD 85
-device sits at a port with A2 high, which is what makes decoding the module on
-A2 alone workable in the first place.
-
 STATUS BITS
 
     bit 0   01h   there is room to send a byte to the PC
     bit 1   02h   a byte from the PC is waiting
-
-These positions match the PMD 85 emulator, which maps port 3Fh to a TCP socket
-and reports data availability on 3Eh bit 1. Same layout on both, so the same
-8080 code runs against the emulator and against this card - worth more than any
-cleverness about where the bits sit.
-
-TX ready is still free, since bit 0 rotates straight into carry:
-
-    IN   3Eh
-    RRC             ; bit 0 -> carry   (or RAR)
-    JC   can_send
-
-RX ready is bit 1, so it costs a mask:
-
-    IN   3Eh
-    ANI  ST_RXRDY   ; 02h
-    JNZ  have_byte
-
-The A2Pico demo does the equivalent trick for a 6502, shifting its FIFO status
-into bits 6 and 7 so a single BIT lands them in V and N. Same idea - put the
-flags where the CPU can reach them cheaply - but matching the emulator wins
-where the two disagree.
-
-THE SPLIT STROBE
-
-The PMD 85 delivers every read strobe twice - see the PLATFORM QUIRK block in
-pmd85pico.h - which matters here because IN 3Fh CONSUMES a byte. Read it twice
-and a character disappears from the stream.
-
-PMD85_FI2_FILTER, on by default, deals with it in the library: the runt is
-discarded in PIO on its FI2 phase and core 1 sees one cycle per read. Nothing
-in this file has to think about it, and the pop is just a pop.
-
-examples/fifo-read-dedupe shows what this file would have to do instead if the
-filter were off.
-
-Writes are never de-duplicated and never need to be: the examples/mrm soak
-counted exactly 65537 page writes and exactly 131073 address writes against an
-8080 program that performed exactly those numbers.
 
 BUFFERING
 
@@ -90,11 +27,6 @@ Two rings, one per direction, each with a single producer and a single
 consumer, so free-running head and tail indices need no locking. Core 1 must
 never block, and core 0 blocking - which stdio does when the host is slow -
 never touches the bus, because the two cores are independent.
-
-Deliberately NOT the SIO inter-core FIFO that A2Pico's demo uses. It is only
-four entries deep on RP2350, and the SDK reserves it for its own purposes -
-multicore_lockout in particular, which is what a future firmware would need to
-quiesce core 1 while writing flash.
 
 */
 
@@ -119,6 +51,7 @@ PICO_DEFAULT_UART_TX_PIN overridden because the default GP0 is /INT here), or a
 second CDC interface on the same physical USB connector, which the host
 enumerates as its own tty.
 */
+
 // How long the LED stays lit after any traffic. Long enough to see a transfer
 // that is over in microseconds.
 #define LED_HOLD_MS 100
@@ -182,9 +115,6 @@ microseconds and needs no scaling. It is 32-bit and free-running, wrapping
 about every 71 minutes - and the comparison below is unsigned subtraction, so
 it stays correct across a wrap.
 
-Deliberately NOT SysTick, which is 24 bits and wraps every 83.9ms at 200MHz:
-far short of this window, and stale-timestamp bugs of exactly that shape have
-bitten this codebase before - see examples/fifo-read-dedupe.
 */
 #define DOUBLE_RESET_US 1000000u
 
@@ -192,74 +122,69 @@ extern const uint8_t  pmd_rom[];
 extern const uint32_t pmd_rom_size;
 
 /*
-RAM copies of the image parameters. pmd_rom_size lives in .rodata, so testing
-against it directly is a FLASH read on the critical path - and core 0 streams
-instruction fetches through the same 16KB XIP cache, so that line gets evicted
-and the read costs 550ns or more inside a 237ns budget. See examples/mrm,
-where the identical mistake produced 0.03%% corrupted bytes.
+=============================================================================
+THE PAGED IMAGE
 
-Set before core 1 launches, so neither core can observe them half-initialised.
+A Mega ROM module is sixteen 32KB pages selected by a write to port 6Fh - see
+examples/mrm for the register, the wrapping and the 8080 side. 512KB of image
+does not fit in the RP2350's 520KB of SRAM alongside everything else, so this
+does not try to hold all of it.
+
+It holds the pages that are worth holding. Blank pages are detected at load time.
+
+    page_slot[n]   which RAM slot serves page n, or -1 for a blank page
+    page_fill[n]   the filler byte a blank page reads as
+
+=============================================================================
 */
-static const uint8_t * volatile rom_base;
-static volatile uint32_t        rom_len;
 
-// The built-in image's length, in RAM for the same reason: the reset handler
-// restores it, and that runs on core 1 where a flash read is not affordable.
-static uint32_t builtin_len;
+#define PAGE_SIZE   0x8000u             // 15 bits: PB plus PC0-PC6
+#define PAGE_COUNT  16                  // a 512KB MegaROM, IO8 only
+#define BANK_PORT   0x6F                // the page register, fully decoded
 
 /*
-The image the DriveWire server most recently sent, and where it goes.
+How many pages can hold real content at once.
 
-Core 0 fills this while core 1 is still serving the OLD image out of
-rom_base - the two never overlap, so no lock is needed for the transfer
-itself. Only the handover needs care, and that is a two-word publish:
-
-    rom_len  = 0            stop serving; every address now reads as filler
-    rom_base = loaded       repoint
-    rom_len  = n            start serving the new image
-
-Shrinking the length FIRST is what makes this safe without stopping core 1.
-The dangerous interleave is core 1 reading the new base against the old
-length, or vice versa - a length of zero is harmless either way, so the
-window between the stores serves filler rather than the wrong byte.
-
-Core 1 only reads these in refresh_pa(), which runs on a WRITE or a reset,
-never inside the 237ns read window. So an image swap can never make a read
-late; the worst it can do is make one PA byte stale until the next write to
-PB, PC or the control word - and the 8080 must write an address before it
-can read it.
+Everything else in this file is fixed, so this is simply what is left of SRAM
+divided by the page size. Raising it past what will fit does not fail at build
+time in any obvious way - it fails as a corrupted heap - so it is deliberately
+conservative, and the loader reports running out rather than overrunning.
 */
-static uint8_t loaded_rom[ROMLOAD_BLOCK];
+#ifndef ROMLOAD_SLOTS
+#define ROMLOAD_SLOTS 12
+#endif
+
+static uint8_t page_data[ROMLOAD_SLOTS][PAGE_SIZE];
+
+static volatile int8_t  page_slot[PAGE_COUNT];
+static volatile uint8_t page_fill[PAGE_COUNT];
 
 /*
-Where a block lands before we know what it is.
+The page the 8080 has selected, resolved.
 
-A DriveWire transaction cannot report its outcome until the return code, which
-comes after the block and after our checksum - so a block has to be received
-in full before we can know whether it is image data or the padding the server
-sends past EOF. Receiving into the image directly would mean writing padding
-over it and then having to undo that.
-
-Costs another ROMLOAD_BLOCK of SRAM. Worth it: the alternative is either
-trusting the block before the RC confirms it, or abandoning the transaction
-early, and abandoning it leaves the server writing into a port nobody is
-draining until its own timeout.
+page_slot and page_fill are consulted once per page-register write
+cur_page NULL means the selected page is constant and reads as cur_fill.
 */
-static uint8_t blk_buf[ROMLOAD_BLOCK];
+static const uint8_t * volatile cur_page;
+static volatile uint8_t         cur_fill = 0xFF;
+static volatile uint8_t         cur_bank;
+
+extern const uint8_t  pmd_rom[];
+extern const uint32_t pmd_rom_size;
 
 /*
-What the 8080 would get from each of the four 8255 registers, RIGHT NOW.
+The built-in image, in RAM copies.
+*/
+static const uint8_t *builtin_base;
+static uint32_t       builtin_len;
 
-The read path is the only place on this card with a hard deadline - about
-237ns from /IOR falling, part of it already spent in the PIO capture. Anything
-computed there is computed against the clock. So nothing is: PA's byte is
-worked out when PB, PC or the control word is written, which is microseconds
-of slack away, and the read becomes a single indexed load.
+/*
+Buffer for DriveWire sector = one 32K page
+*/
+static uint8_t blk_buf[PAGE_SIZE];
 
-That is the same trade examples/mrm makes with its prefetch window, for the
-same reason. The symptom when there is not enough margin is distinctive:
-corrupted bytes are always the correct byte with extra bits SET, never
-cleared, because the 8080 samples while the bus is still being pulled down.
+/*
+What the 8080 would get from each of the four 8255 registers.
 */
 static uint8_t reg_read[4];
 
@@ -268,23 +193,11 @@ static volatile uint8_t reg_pc = PC_OFF;
 static volatile uint8_t reg_cwr;
 
 /*
-PA reads are counted three ways on purpose. "the module was not read" and "the
-module was read and we returned FFh" look identical from the PMD 85 side, and
-counting only the successful case cannot tell them apart:
-
-    n_pa    every PA read, whatever came of it
-    n_off   returned FFh because PC7 said the module was disabled
-    n_oor   returned FFh because the address is past the end of the image
-    n_rom   actually served a byte out of the image
-
-PC7 is worth watching in particular. On a v1 module it switched the EPROM bias
-rails and on v3 it steered the chip-select decoder, but on a Mega module it is
-NOT CONNECTED - so software written for a Mega may leave it set, and a faithful
-v1/v3 emulation like this one would blank every read.
+Byte counters on data port 0x3F
 */
-static volatile uint32_t n_in, n_out, n_dup;
-static volatile bool     reset;
+static volatile uint32_t n_in, n_out;
 
+static volatile bool     reset;
 // Double-reset detection. Only core 1 touches these, from the reset handler.
 static uint32_t last_reset_us;
 static bool     had_reset;
@@ -292,15 +205,71 @@ static bool     had_reset;
 // Set when a double reset put the built-in image back; core 0 reports it.
 static volatile bool restored;
 
+/*
+Set by core 1 on any reset, cleared by core 0 when it starts a load.
+
+A reset during a load is the one case where the two cores write the page table
+with no ordering between them. The 8080 is normally parked in its mount
+routine while the loader runs, so this needs someone to press reset at exactly
+the wrong moment - but the outcome is bad enough to be worth one flag:
+
+  - a plain reset selects page 0 out of a table that is still being filled
+  - a double reset restores the built-in image, and then the loader commits
+    its own table over the top, silently undoing the restore the user just
+    asked for
+
+Core 0 tests this before committing and reports LOAD_BROKEN instead, so a
+reset always wins. Checked once, off the bus path, after the transfer is
+already over.
+*/
+static volatile bool reset_during_load;
+
 // Off the critical path by construction: only ever called from a write or a
 // reset, never from a read.
 static __always_inline void refresh_pa(void) {
     uint32_t a = ((uint32_t)(reg_pc & PC_ADDR) << 8) | reg_pb;
 
     reg_read[REG_PA] = (reg_pc & PC_OFF) ? 0xFF
-                     : (a < rom_len)     ? rom_base[a]
-                     :                     0x55;
+                     : cur_page          ? cur_page[a]
+                     :                     cur_fill;
     reg_read[REG_PC] = reg_pc;
+}
+
+/*
+Update cur_page on a write to 6Fh and on a reset, never from a read.
+*/
+static __always_inline void select_bank(uint8_t n) {
+    n &= (PAGE_COUNT - 1);
+    cur_bank = n;
+
+    int8_t slot = page_slot[n];
+    if (slot < 0) {
+        cur_page = NULL;
+        cur_fill = page_fill[n];
+    } else {
+        cur_page = page_data[slot];
+    }
+}
+
+/*
+Put the firmware's own image back, as page 0, with every other page empty.
+*/
+static void __time_critical_func(install_builtin)(void) {
+    for (uint32_t i = 0; i < PAGE_COUNT; i++) {
+        page_slot[i] = -1;
+        page_fill[i] = 0xFF;
+    }
+
+    uint32_t n = builtin_len < PAGE_SIZE ? builtin_len : PAGE_SIZE;
+    for (uint32_t i = 0; i < n; i++) {
+        page_data[0][i] = builtin_base[i];
+    }
+    for (uint32_t i = n; i < PAGE_SIZE; i++) {
+        page_data[0][i] = 0xFF;
+    }
+    page_slot[0] = 0;
+
+    select_bank(0);
 }
 
 static void __time_critical_func(resethandler)(bool asserted) {
@@ -310,23 +279,11 @@ static void __time_critical_func(resethandler)(bool asserted) {
         /*
         A DOUBLE reset puts the built-in image back.
 
-        One reset restarts the machine on whatever image is loaded, which is
-        what you want almost every time - load an image, reset, boot it, reset
-        again to restart it. Two resets within a second revert to the image
-        built into the firmware.
-
-        Splitting it this way keeps both operations available without a button
-        or a host command: the common case is the plain one, and the escape
-        hatch is a gesture the user cannot perform by accident. It is the same
-        convention as BOOTSEL-via-double-reset, so it should already feel
-        familiar.
-
-        The restore is ordered like the loader's publish, and for the same
-        reason: length to zero first, so the window between the stores serves
-        filler rather than a new base against an old length. Nothing here can
-        actually race - this runs on core 1, which is the only reader - but
-        the two places that repoint the image should not look different.
+        One reset restarts the machine on whatever image is loaded. Two resets
+        within a second revert to the image built into the firmware.
         */
+        reset_during_load = true;       // core 0 clears this when a load starts
+
         uint32_t now  = timer_hw->timerawl;
         bool     dbl  = had_reset && (uint32_t)(now - last_reset_us) < DOUBLE_RESET_US;
 
@@ -334,15 +291,16 @@ static void __time_critical_func(resethandler)(bool asserted) {
         had_reset     = true;
 
         if (dbl) {
-            rom_len  = 0;
-            rom_base = pmd_rom;
-            rom_len  = builtin_len;
+            install_builtin();
             restored = true;
 
             // Start counting again, so the reset that boots the restored
             // image is an ordinary single one rather than half of the next
             // pair.
             had_reset = false;
+        } else {
+            // A plain reset keeps the loaded image but returns to page 0
+            select_bank(0);
         }
 
         reg_pb  = 0;
@@ -396,23 +354,15 @@ static void __time_critical_func(board)(void) {
 
             } else
             if (IS_OURS(port)) {
-
-                /*
-                Everything this needs was worked out when the address was
-                written. Mask, load, drive - nothing else stands between the
-                strobe and the data.
-                */
+                // place a value from 8255's register to data bus
                 a2pico_putdata(reg_read[port & 3]);
 
-                // ---- past the deadline; bookkeeping is free from here ----
-                if ((port & 3) == REG_PA) {
-                }
+                // past the deadline; bookkeeping is free from here
+                // if ((port & 3) == REG_PA) {
+                // }
             }
 
         } else {                                    // 8080 OUT cycle
-
-            // Drain the write state machine even for foreign ports - its RX
-            // FIFO is four deep and stale entries desynchronise later writes.
             uint32_t data = a2pico_getdata();
 
             if (port == PORT_DATA) {
@@ -426,6 +376,12 @@ static void __time_critical_func(board)(void) {
             } else if (port == PORT_STAT) {
 
                 rx_tail = rx_head;                  // discard pending input
+
+            } else if (port == BANK_PORT) {
+
+                // page register
+                select_bank((uint8_t)data);
+                refresh_pa();
 
             } else
             if (IS_OURS(port)) {
@@ -486,13 +442,6 @@ The length field carries two separate adjustments:
     +100h   a workaround for a PMD 85-1 monitor bug, where the routine
             transfers 256 bytes fewer than asked for
 
-The workaround is not conditional, so on a PMD 85-2 or later the transfer
-overshoots by 256 bytes. Those reads land past the end of the image and are
-answered with filler, which is harmless - and was quite useful while debugging,
-since the filler is a different code path from a real read.
-
-Only absolute references, so it runs correctly wherever the monitor staged it.
-
 */
 
 #if ROMLOAD_VERBOSE
@@ -521,41 +470,7 @@ static void banner(void) {
 
 THE ROM LOADER
 
-DriveWire is a request/response protocol over a byte stream, and normally this
-card is a dumb pipe for it: the 8080 talks, the PC answers, nothing here looks
-at the bytes. Mounting a ROM image is the one case where that is not enough.
-
-A disk image is served on demand - the 8080 asks for a sector when it wants
-one, and the pipe carries that fine. A ROM module is not: its content has to
-be present in the card BEFORE the 8080 reads it, because the 8080 reads it as
-memory, not as a device. There is no request to forward.
-
-So the card watches the stream for the mount command, and when it sees one it
-stops being a pipe for a moment and becomes a DriveWire CLIENT itself, pulling
-the image down block by block on the same connection. This mirrors BeckerPort
-in the PMD 85 emulator, which does exactly this against a TCP socket.
-
-Strictly this does not belong in a port proxy - it is ROM management wearing a
-proxy's clothes. It lives here because the mount command is only visible here.
-
---------------------------------------------------------------------------
-WHAT THE 8080 SEES
-
-Nothing, except that its mount reply takes a while.
-
-While the loader runs, core 0 stops servicing the rings. rx stays empty, so
-the status port reports no data and the 8080 spins in whatever read loop it
-was already in. Its writes keep landing in tx_buf, untouched, and are sent on
-when the loader finishes - so the command it was in the middle of completes
-normally. That is the same trick the emulator plays with _tmp_buffer, except
-that here the ring IS the temporary buffer and nothing has to be copied.
-
-Core 1 is not involved at all. It keeps serving the bus throughout.
-
---------------------------------------------------------------------------
-THE CONVERSATION
-
-Per block, mirroring the emulator:
+Per block conversation
 
     -> 'R'+128, drive, sector>>16, sector>>8, sector      5 bytes
     <- one block of ROMLOAD_BLOCK bytes
@@ -565,9 +480,6 @@ Per block, mirroring the emulator:
 RC 0 means the block is good; ask for the next one. RC 211 is DriveWire's
 E_EOF and ends the transfer normally. Anything else is an error.
 
-In practice a 32KB image is one block, and the second request returns EOF -
-which is what the server log shows: SECTOR 0 read, SECTOR 1 answers EOF.
-
 =========================================================================== */
 
 #define DW_READ     ('R' + 128)     // OP_READEX
@@ -575,7 +487,7 @@ which is what the server log shows: SECTOR 0 read, SECTOR 1 answers EOF.
 #define DW_EOF      211             // E_EOF
 
 // How long to wait for the server before giving up and going back to being a
-// pipe. Generous: the server may be fetching over SMB, as the logs show.
+// pipe.
 #define DW_TIMEOUT_MS   5000
 
 /*
@@ -587,8 +499,7 @@ the emulator's BeckerMonitor keys on:
     OUT E2   OUT 00   IN 01   OUT E2   OUT F8   OUT 03   OUT <any>
 
 Two directions, so the matcher has to see both streams. A byte in the wrong
-direction resets the match, as does a wrong value - the emulator's monitor
-does the same, and it means a partial match costs nothing.
+direction resets the match, as does a wrong value.
 
 The final byte is the drive slot and is matched as "any" so the sniffer fires
 on a mount to any slot; whether it was OUR slot is settled by asking the
@@ -640,7 +551,7 @@ static bool mount_sniff(uint8_t value, bool input) {
     return false;
 }
 
-// ---- blocking helpers, used only while the loader has the connection ------
+// blocking helpers, used only while the loader has the connection
 
 // The rings are not serviced in here, on purpose - see WHAT THE 8080 SEES.
 static bool dw_send(const uint8_t *buf, uint32_t len) {
@@ -670,45 +581,56 @@ static bool dw_recv(uint8_t *buf, uint32_t len) {
 }
 
 /*
-Pull the image down and publish it. Returns the number of bytes loaded, or 0
-if nothing usable arrived - in which case the old image is left alone, which
-matters: a failed load must not blank a module the 8080 is running from.
+Pull the image down and install it.
+
+Two kinds of failure, and they need different handling by the caller:
+
+    LOAD_OK       the new image is live
+    LOAD_NONE     nothing was touched; the current image is still intact
+    LOAD_BROKEN   slots were already overwritten before the failure, so the
+                  current image no longer exists in full
+
+LOAD_BROKEN is the one that matters. Slots are filled in place - at these
+sizes there is no room to stage a whole image and swap it in - so a failure
+partway through has already destroyed some of what was being served. Carrying
+on would mean a module that is part old image and part new, which boots into
+something that behaves like a hardware fault. The caller must restore the
+built-in image on LOAD_BROKEN; there is nothing else it can safely do.
+
+Anything that fails BEFORE the first slot is written is LOAD_NONE, and the
+machine keeps running from whatever it already had.
 */
-static uint32_t rom_load(void) {
-    uint32_t total = 0;
+typedef enum { LOAD_OK, LOAD_NONE, LOAD_BROKEN } load_result;
+
+static load_result rom_load(uint32_t *loaded) {
+    uint32_t total      = 0;
+    uint32_t used_slots = 0;
+    uint32_t n_const    = 0;
+
+    // Built up as blocks arrive, copied over the live table once the whole
+    // image is in. Every page starts empty: a page the server never sends
+    // reads as FFh, the same as reading past the end of an image in mrm.
+    int8_t  new_slot[PAGE_COUNT];
+    uint8_t new_fill[PAGE_COUNT];
+    for (uint32_t i = 0; i < PAGE_COUNT; i++) {
+        new_slot[i] = -1;
+        new_fill[i] = 0xFF;
+    }
+
+    // Anything from here on that resets the machine invalidates this load.
+    reset_during_load = false;
 
     for (uint32_t blk = 0; ; blk++) {
 
         uint8_t cmd[5] = { DW_READ, ROMLOAD_DRIVE,
                            (uint8_t)(blk >> 16), (uint8_t)(blk >> 8), (uint8_t)blk };
         if (!dw_send(cmd, sizeof(cmd))) {
-            return 0;
+            return used_slots ? LOAD_BROKEN : LOAD_NONE;
         }
 
-        /*
-        Every transaction has to be finished once it has been started.
-
-        The server cannot tell us the outcome early. Past the end of the image
-        it still sends a full block - padding - and it still waits for the
-        checksum, because the return code is the LAST thing in the exchange
-        and there is nowhere earlier to put it. From the card's side the
-        padding block and a real one are indistinguishable until the RC
-        arrives, which is the whole reason the RC exists.
-
-        So: receive, checksum, read the RC, and only then decide what the
-        block was. Walking away after sending a request leaves the server
-        writing into a port nobody is draining until its own write timeout,
-        and every later exchange is off by one block - on the server that
-        looks like "TTY write() TIMEOUT" right after an OP_READ.
-
-        This is why the block is received into a scratch buffer rather than
-        straight into the image: on EOF the bytes just landed are padding and
-        get dropped. The emulator does the same thing, reading into
-        _blk_buffer and appending to _rom_data only on RC 0.
-        */
         if (!dw_recv(blk_buf, ROMLOAD_BLOCK)) {
             LOG("  timed out receiving block %u\n", (unsigned)blk);
-            return 0;
+            return used_slots ? LOAD_BROKEN : LOAD_NONE;
         }
 
         uint16_t sum = 0;
@@ -717,13 +639,13 @@ static uint32_t rom_load(void) {
         }
         uint8_t csum[2] = { (uint8_t)(sum >> 8), (uint8_t)sum };   // big-endian
         if (!dw_send(csum, sizeof(csum))) {
-            return 0;
+            return used_slots ? LOAD_BROKEN : LOAD_NONE;
         }
 
         uint8_t rc;
         if (!dw_recv(&rc, 1)) {
             LOG("  timed out waiting for RC on block %u\n", (unsigned)blk);
-            return 0;
+            return used_slots ? LOAD_BROKEN : LOAD_NONE;
         }
 
         if (rc == DW_EOF) {
@@ -731,53 +653,75 @@ static uint32_t rom_load(void) {
         }
         if (rc != DW_OK) {
             LOG("  server returned RC %u on block %u\n", (unsigned)rc, (unsigned)blk);
-            return 0;
+            return used_slots ? LOAD_BROKEN : LOAD_NONE;
         }
 
-        /*
-        A real block, and it has to fit whole.
-
-        An image too big for the buffer is ABANDONED, not truncated: booting a
-        partially loaded image means running code whose second half is missing,
-        which fails in ways that look like a hardware fault rather than a
-        missing file. Returning 0 here leaves whatever is currently live
-        untouched, so the machine keeps a module it can actually boot.
-
-        The transaction that just completed was closed properly, so the server
-        is in a clean state and the next mount still works.
-        */
-        if (total + ROMLOAD_BLOCK > sizeof(loaded_rom)) {
-            LOG("  image is larger than %u bytes - not loading it\n",
-                (unsigned)sizeof(loaded_rom));
-            return 0;
+        // A real block. Does it need a slot?
+        if (blk >= PAGE_COUNT) {
+            LOG("  image has more than %u pages - not loading it\n",
+                (unsigned)PAGE_COUNT);
+            return used_slots ? LOAD_BROKEN : LOAD_NONE;
         }
 
-        for (uint32_t i = 0; i < ROMLOAD_BLOCK; i++) {
-            loaded_rom[total + i] = blk_buf[i];
+        uint8_t  v0 = blk_buf[0];
+        bool     constant = true;
+        for (uint32_t i = 1; i < ROMLOAD_BLOCK; i++) {
+            if (blk_buf[i] != v0) {
+                constant = false;
+                break;
+            }
+        }
+
+        if (constant) {
+            new_slot[blk] = -1;
+            new_fill[blk] = v0;
+            n_const++;
+        } else {
+            if (used_slots >= ROMLOAD_SLOTS) {
+                LOG("  image needs more than %u content pages - not loading it\n",
+                    (unsigned)ROMLOAD_SLOTS);
+                return used_slots ? LOAD_BROKEN : LOAD_NONE;
+            }
+            for (uint32_t i = 0; i < ROMLOAD_BLOCK; i++) {
+                page_data[used_slots][i] = blk_buf[i];
+            }
+            new_slot[blk] = (int8_t)used_slots;
+            used_slots++;
         }
         total += ROMLOAD_BLOCK;
     }
 
     if (total == 0) {
-        return 0;
+        return LOAD_NONE;               // EOF on block 0: there was no image
     }
 
-    // Publish. Length down first - see the comment on loaded_rom.
-    rom_len  = 0;
-    __dmb();
-    rom_base = loaded_rom;
-    __dmb();
-    rom_len  = total;
+    // A reset while this was running wins.
+    if (reset_during_load) {
+        LOG("  reset during load - discarding it\n");
+        return LOAD_BROKEN;
+    }
 
-    return total;
+    // Commit the new table.
+    for (uint32_t i = 0; i < PAGE_COUNT; i++) {
+        page_slot[i] = new_slot[i];
+        page_fill[i] = new_fill[i];
+    }
+    select_bank(0);
+
+    LOG("  %u pages: %u with content, %u constant\n",
+        (unsigned)(total / ROMLOAD_BLOCK), (unsigned)used_slots,
+        (unsigned)n_const);
+
+    *loaded = total;
+    return LOAD_OK;
 }
 
 int main(void) {
     set_sys_clock_khz(200000, false);
 
-    builtin_len = pmd_rom_size;
-    rom_base    = pmd_rom;
-    rom_len     = builtin_len;
+    builtin_base = pmd_rom;
+    builtin_len  = pmd_rom_size;
+    install_builtin();
 
     busctrl_hw->priority = BUSCTRL_BUS_PRIORITY_PROC1_BITS;
     multicore_launch_core1(board);
@@ -790,11 +734,7 @@ int main(void) {
 
     stdio_usb_init();
 
-    /*
-    No CRLF translation. A terminal bridge should pass bytes through untouched
-    - the PMD 85's idea of a line ending is its own business - and the moment
-    anything binary crosses this link, translation corrupts it.
-    */
+    // No CRLF translation
     stdio_set_translate_crlf(&stdio_usb, false);
 
 #if ROMLOAD_VERBOSE
@@ -804,14 +744,7 @@ int main(void) {
     absolute_time_t next = make_timeout_time_ms(1000);
     bool was_connected = false;
 
-    /*
-    The LED shows traffic, not connection state. A DriveWire exchange can be a
-    handful of bytes and over in microseconds, which would be invisible, so any
-    activity lights it for at least LED_HOLD_MS.
-
-    n_in and n_out only ever increase, so their sum is an exact change
-    detector - no need to track edges.
-    */
+    // The LED shows traffic
     uint32_t        io_seen  = 0;
     absolute_time_t led_off  = get_absolute_time();
 
@@ -827,12 +760,7 @@ int main(void) {
 
         if (connected) {
 
-            /*
-            Send in one contiguous run rather than a byte at a time. fwrite
-            reaches the USB driver as a single bulk call - the SDK's _write
-            hands the whole buffer to stdio_usb_out_chars, which chunks it to
-            whatever the endpoint will take.
-            */
+            // Send in one contiguous run rather than a byte at a time
             uint32_t used = TX_USED();
             if (used) {
                 uint32_t off = tx_tail & RING_MASK;
@@ -841,12 +769,7 @@ int main(void) {
                     run = used;
                 }
 
-                /*
-                Sniff before forwarding. The mount command has to reach the
-                server either way - the server does its own half of the mount,
-                and the image request that follows depends on it - so this
-                only watches; it never swallows a byte.
-                */
+                // Sniff before forwarding
                 for (uint32_t i = 0; i < run; i++) {
                     if (mount_sniff(tx_buf[off + i], false)) {
                         mount_at = off + i + 1;
@@ -857,33 +780,38 @@ int main(void) {
                 fflush(stdout);
                 tx_tail += run;
 
-                /*
-                Load only once the mount command has actually gone out, and
-                only if it was the last thing in the run - otherwise bytes the
-                8080 sent after it would be stranded behind the loader's own
-                traffic on the wire.
-                */
+                // Load ROM image if mount command was detected
                 if (mount_at) {
                     bool trailing = (mount_at == off + run);
                     mount_at = 0;
                     if (trailing) {
                         LOG("  mount seen - loading ROM image\n");
-                        uint32_t n = rom_load();
-                        if (n) {
+                        uint32_t n = 0;
+                        switch (rom_load(&n)) {
+                        case LOAD_OK:
                             LOG("  loaded %u bytes\n", (unsigned)n);
-                        } else {
+                            break;
+
+                        case LOAD_NONE:
                             LOG("  load failed - keeping the current image\n");
+                            break;
+
+                        case LOAD_BROKEN:
+                            /*
+                            The load overwrote slots before it failed.
+                            Put the built-in image back.
+                            */
+                            LOG("  load failed after overwriting - "
+                                "restoring the built-in image\n");
+                            install_builtin();
+                            restored = true;
+                            break;
                         }
                     }
                 }
             }
 
-            /*
-            Take from the host only while there is room. Stopping is the flow
-            control: the CDC RX buffer fills, TinyUSB starts NAKing, and the
-            sender's write() eventually blocks. Nothing is lost, and no
-            protocol is needed to arrange it.
-            */
+            // Take from the host only while there is room
             for (int i = 0; i < 64 && RX_USED() < RING_SIZE; i++) {
                 int c = getchar_timeout_us(0);
                 if (c == PICO_ERROR_TIMEOUT) {
