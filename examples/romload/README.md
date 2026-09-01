@@ -14,7 +14,7 @@ A plain 32 KB image still works, with the page left at 0.
 ## What happens on a mount
 
 ```
-8080            OUT E2 00 · IN 01 · OUT E2 F8 03 <slot>      the mount command
+8080            OUT E2 00 · IN 01 · OUT E2 F8 03 <mode>      the mount slot 3 command
 card            ... forwards all of it, then stops being a pipe
 card -> PC      R+128, drive 3, sector 0                     its own request
 PC   -> card    32768 bytes
@@ -29,20 +29,15 @@ card            publishes the image, resumes being a pipe
 
 | | |
 |:--|:--|
-| **one reset** | restart on whatever image is currently loaded |
+| **one reset** | restart on whatever image is currently loaded, reset to page 0 |
 | **two resets within a second** | revert to `romload.rmm`, the image built into the firmware |
 
 ## Configuration
 
 | | default | |
 |:--|--:|:--|
-| `ROMLOAD_BLOCK` | 32768 | bytes per `OP_READ`; also the RAM buffer size |
-| `ROMLOAD_DRIVE` | 3 | the device slot carrying the ROM image |
-| `ROMLOAD_SLOTS` | 12 | RAM slots for pages with content |
 | `ROMLOAD_VERBOSE` | 0 | console output — breaks transparency, bring-up only |
 
-Defaults match the emulator's `BeckerPort`, so an existing DriveWire server
-works unchanged.
 
 ```bash
 cmake -B build -DROMLOAD_VERBOSE=1 . && cmake --build build

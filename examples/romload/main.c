@@ -142,6 +142,9 @@ It holds the pages that are worth holding. Blank pages are detected at load time
 #define PAGE_COUNT  16                  // a 512KB MegaROM, IO8 only
 #define BANK_PORT   0x6F                // the page register, fully decoded
 
+#define ROMLOAD_DRIVE 3
+#define ROMLOAD_BLOCK 32768
+
 /*
 How many pages can hold real content at once.
 
@@ -150,9 +153,7 @@ divided by the page size. Raising it past what will fit does not fail at build
 time in any obvious way - it fails as a corrupted heap - so it is deliberately
 conservative, and the loader reports running out rather than overrunning.
 */
-#ifndef ROMLOAD_SLOTS
 #define ROMLOAD_SLOTS 12
-#endif
 
 static uint8_t page_data[ROMLOAD_SLOTS][PAGE_SIZE];
 
@@ -192,10 +193,11 @@ static volatile uint8_t reg_pb;
 static volatile uint8_t reg_pc = PC_OFF;
 static volatile uint8_t reg_cwr;
 
-/*
-Byte counters on data port 0x3F
-*/
+// Byte counters on data port 0x3F
 static volatile uint32_t n_in, n_out;
+// Byte counters on ROM reads
+static volatile uint32_t r_in;
+
 
 static volatile bool     reset;
 // Double-reset detection. Only core 1 touches these, from the reset handler.
@@ -358,8 +360,9 @@ static void __time_critical_func(board)(void) {
                 a2pico_putdata(reg_read[port & 3]);
 
                 // past the deadline; bookkeeping is free from here
-                // if ((port & 3) == REG_PA) {
-                // }
+                if ((port & 3) == REG_PA) {
+                    r_in++;
+                }
             }
 
         } else {                                    // 8080 OUT cycle
@@ -826,11 +829,12 @@ int main(void) {
 #if ROMLOAD_VERBOSE
         if (time_reached(next)) {
             next = make_timeout_time_ms(1000);
-            LOG("ROMLOAD usb %s  in=%u out=%u  rx %u/%u tx %u/%u\n",
+            LOG("ROMLOAD usb %s  in=%u out=%u  rx %u/%u tx %u/%u  rom in=%u\n",
                 connected ? "up" : "down",
                 (unsigned)n_in, (unsigned)n_out,
                 (unsigned)RX_USED(), RING_SIZE,
-                (unsigned)TX_USED(), RING_SIZE);
+                (unsigned)TX_USED(), RING_SIZE),
+                (unsigned)r_in;
         }
 
         if (reset) {
@@ -850,7 +854,7 @@ int main(void) {
 #endif
 
         if (led >= 0) {
-            uint32_t io_now = n_in + n_out;
+            uint32_t io_now = n_in + n_out + r_in;
             if (io_now != io_seen) {
                 io_seen = io_now;
                 led_off = make_timeout_time_ms(LED_HOLD_MS);
