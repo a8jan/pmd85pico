@@ -833,8 +833,8 @@ int main(void) {
                 connected ? "up" : "down",
                 (unsigned)n_in, (unsigned)n_out,
                 (unsigned)RX_USED(), RING_SIZE,
-                (unsigned)TX_USED(), RING_SIZE),
-                (unsigned)r_in;
+                (unsigned)TX_USED(), RING_SIZE,
+                (unsigned)r_in);
         }
 
         if (reset) {
