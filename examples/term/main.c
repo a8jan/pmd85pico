@@ -226,9 +226,17 @@ static void __time_critical_func(resethandler)(bool asserted) {
         reg_read[REG_PB] = 0;
         refresh_pa();
 
-        // Drop anything the PC sent that the machine never read. Only core 1
-        // touches rx_tail, so this single store is safe against core 0.
-        rx_tail = rx_head;
+        /*
+        Drop anything the PC sent that the machine never read. Only core 1
+        touches rx_tail, so this single store is safe against core 0.
+
+        The outbound ring goes too: a half-written command from the program
+        that just died would otherwise reach the server and have its answer
+        read by the new one, one byte out of step for good. Core 0 has to do
+        that one - see tx_discard.
+        */
+        rx_tail    = rx_head;
+        tx_discard = true;
 
         reset = true;
     }
