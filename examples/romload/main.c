@@ -239,8 +239,10 @@ the push takes - but the outcome is bad enough to be worth one flag:
     own table over the top, silently undoing the restore the user just asked
     for
 
-Core 0 tests this before committing and refuses the commit instead, so a reset
-always wins. Checked once, off the bus path, after the transfer is over.
+Core 0 tests it on the next WRITE and again at the commit, refusing both, so a
+reset always wins. The WRITE is what ends the push promptly - FujiNet gives up
+on one NAK rather than running to the CLOSE - and the commit stays as the
+backstop for a reset after the last WRITE. Both off the bus path.
 */
 static volatile bool reset_during_load;
 
@@ -587,6 +589,18 @@ static bool sink_begin(void *ctx, uint32_t size) {
 
 static bool sink_append(void *ctx, const uint8_t *data, size_t n) {
     (void)ctx;
+
+    /*
+    A reset invalidates the push, and refusing the next WRITE ends it within a
+    round trip: dbc_rx NAKs this one, FujiNet gives up and sends CLOSE 01, and
+    discard puts the built-in image back milliseconds after the reset instead
+    of at the commit, seconds later.
+    */
+    if (reset_during_load) {
+        LOG("  reset during push - refusing the rest\n");
+        return false;
+    }
+
     while (n) {
         uint32_t room = PAGE_SIZE - stage_len;
         uint32_t take = n < room ? (uint32_t)n : room;
