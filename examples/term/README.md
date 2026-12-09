@@ -12,7 +12,8 @@ waiting at two I/O ports.
     IN  3Eh     status
     IN  3Fh     read a byte received from the PC
     OUT 3Fh     send a byte to the PC
-    OUT 3Eh     discard input the PC sent that the 8080 never read
+    OUT 3Eh     control: bit 0 discard pending output, bit 1 pending input
+                (write 1 to discard, 03h for both, 00h is a no-op)
 
     F8h-FBh     the ROM module's 8255A, mirrored on every port with A2 low
 
@@ -52,6 +53,41 @@ The A2Pico demo does the equivalent for a 6502, shifting its FIFO status into
 bits 6 and 7 so a single `BIT` drops them into V and N — put the flags where
 the CPU can reach them cheaply, and let the device model do the shifting. Same
 idea, but matching the emulator wins where the two disagree.
+
+## Control bits
+
+Writing to `3Eh` discards buffered bytes. Each bit names a direction, matching
+the position the status read reports it on:
+
+| bit | | |
+|:--|:--|:--|
+| 0 (`01h`) | | discard what the 8080 queued but the PC has not been sent |
+| 1 (`02h`) | | discard what the PC sent but the 8080 has not read |
+| 2-7 | | reserved, write 0 |
+
+Write 1 to discard that direction. `00h` does nothing, so a stray write cannot
+throw data away.
+
+**A program should reset both directions before its first exchange:**
+
+```asm
+    MVI  A,03h
+    OUT  3Eh
+```
+
+After a machine reset the program that just died can leave a part-written
+command queued outbound and an unread answer inbound. Either one puts every
+later response one byte out of step, and a stream of fixed-length reads never
+resynchronises — the symptom is a program that talks correctly but displays
+empty fields.
+
+Clearing the outbound ring is not instant: core 1 records the request and core 0
+services it, because core 0 owns the tail index and resetting it from the bus
+side would desync a drain already in flight.
+
+Unlike the status bits, these are **not** in the PMD 85 emulator's Becker port
+yet — there was no discard there when it was written. Code that relies on them
+needs the emulator side added first.
 
 ## The split strobe
 

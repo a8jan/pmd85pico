@@ -22,7 +22,7 @@ added later without changing anything below.
     IN  3Eh     status
     IN  3Fh     read a byte received from the PC
     OUT 3Fh     send a byte to the PC
-    OUT 3Eh     discard anything the PC has sent but the 8080 has not read
+    OUT 3Eh     control: discard a direction's pending bytes
 
     F8h-FBh     the ROM module's 8255A (mirrored on every port with A2 low)
 
@@ -35,6 +35,17 @@ STATUS BITS
 
     bit 0   01h   there is room to send a byte to the PC
     bit 1   02h   a byte from the PC is waiting
+
+CONTROL BITS (OUT 3Eh)
+
+    bit 0   01h   discard what the 8080 queued but the PC has not been sent
+    bit 1   02h   discard what the PC sent but the 8080 has not read
+    2-7           reserved, write 0
+
+Write 1 to discard that direction; 03h resets both, 00h does nothing. A
+program should reset both before its first exchange: after a machine reset the
+dead program can leave a part-written command outbound and an unread answer
+inbound, either of which puts every later response one byte out of step.
 
 These positions match the PMD 85 emulator, which maps port 3Fh to a TCP socket
 and reports data availability on 3Eh bit 1. Same layout on both, so the same
@@ -138,6 +149,11 @@ for what a device model must do without it."
 #define ST_TXRDY    0x01            // bit 0
 #define ST_RXRDY    0x02            // bit 1
 
+// OUT 3Eh: write 1 to discard that direction. 0 is a no-op, so a stray write
+// cannot throw data away. Same bit as the status read reports the direction on.
+#define CTL_TXDISC  0x01            // bit 0
+#define CTL_RXDISC  0x02            // bit 1
+
 // ---- ROM module (see examples/rmm) -----------------------------------------
 
 #define REG_PA      0
@@ -162,6 +178,9 @@ static volatile uint32_t rx_head, rx_tail;
 // PMD 85 -> PC. Core 1 produces, core 0 consumes.
 static uint8_t           tx_buf[RING_SIZE];
 static volatile uint32_t tx_head, tx_tail;
+
+// Set by core 1, serviced by core 0: discard whatever the 8080 queued outbound.
+static volatile bool tx_discard;
 
 #define RX_USED()   (rx_head - rx_tail)
 #define TX_USED()   (tx_head - tx_tail)
@@ -318,7 +337,14 @@ static void __time_critical_func(board)(void) {
 
             } else if (port == PORT_STAT) {
 
-                rx_tail = rx_head;                  // discard pending input
+                if (data & CTL_RXDISC) {
+                    rx_tail = rx_head;              // core 1 owns rx_tail
+                }
+                if (data & CTL_TXDISC) {
+                    // Core 0 owns tx_tail: resetting it here would desync its
+                    // in-flight drain, so ask instead.
+                    tx_discard = true;
+                }
 
             } else
             if (IS_OURS(port)) {
@@ -461,6 +487,16 @@ int main(void) {
         }
 #endif
         was_connected = connected;
+
+        /*
+        Serviced whether or not the host is there, so a discard always frees
+        the ring and ST_TXRDY with it. Clear the flag first: a request arriving
+        now is served on the next pass rather than lost.
+        */
+        if (tx_discard) {
+            tx_discard = false;
+            tx_tail    = tx_head;
+        }
 
         if (connected) {
 

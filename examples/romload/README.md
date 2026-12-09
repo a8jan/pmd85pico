@@ -64,7 +64,8 @@ cmake -B build -DROMLOAD_VERBOSE=1 . && cmake --build build
     IN  3Eh     status: bit 0 = room to send, bit 1 = byte waiting
     IN  3Fh     read a byte received from the PC
     OUT 3Fh     send a byte to the PC
-    OUT 3Eh     discard input the PC sent that the 8080 never read
+    OUT 3Eh     control: bit 0 discard pending output, bit 1 pending input
+                (write 1 to discard, 03h for both, 00h is a no-op)
 
     OUT 6Fh     select a page (0-15, wrapping)
     F8h-FBh     the ROM module's 8255A
