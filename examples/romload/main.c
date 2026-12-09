@@ -60,8 +60,9 @@ enumerates as its own tty.
 */
 
 // How long the LED stays lit after any traffic. Long enough to see a transfer
-// that is over in microseconds.
-#define LED_HOLD_MS 100
+// that is over in microseconds; below about 20ms a blink only gets dimmer, not
+// harder to notice, but sustained traffic starts to flicker instead of glow.
+#define LED_HOLD_MS 25
 
 #ifndef ROMLOAD_VERBOSE
 #define ROMLOAD_VERBOSE 0

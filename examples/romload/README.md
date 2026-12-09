@@ -74,6 +74,6 @@ status bits, the buffering, the flow control and the boot header format.
 
 ## The LED
 
-Lit for 100 ms after any byte crosses either port, or any pushed packet is
+Lit for 25 ms after any byte crosses either port, or any pushed packet is
 answered, so a transfer that is over in microseconds still shows up as a blink
 and a sustained one as a steady glow.

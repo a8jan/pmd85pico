@@ -32,7 +32,7 @@ the buffering, the flow control and the boot header format.
 
 ## The LED
 
-Lit for 100 ms after any byte crosses either port, rather than following the
+Lit for 25 ms after any byte crosses either port, rather than following the
 USB connection. A DriveWire-style exchange can be a few bytes and over in
 microseconds — invisible without the hold — so this makes short transfers
 show up as a blink and sustained ones as a steady glow.
