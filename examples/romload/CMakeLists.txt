@@ -15,6 +15,7 @@ add_subdirectory(../.. pmd85pico)
 
 target_sources(${PROJECT_NAME} PRIVATE
         main.c
+        dbc.c
         rom.S
         )
 

@@ -4,16 +4,21 @@ PMD 85 ROM loader: a byte pipe between two I/O ports and the USB host, plus a
 ROM module whose CONTENT THE OTHER END CAN REPLACE while the machine runs.
 
 This is examples/portproxy with one addition. The pipe is the same, the ports
-are the same, the 8255 emulation is the same; what is new is that core 0 reads
-the byte stream as it passes and recognises one DriveWire command in it - the
-one that mounts a ROM image. When it sees that command it fetches the image
-over the same connection and swaps it in underneath core 1.
+are the same, the 8255 emulation is the same; what is new is that FujiNet
+PUSHES a ROM image down the same link, as SLIP-framed FujiBus packets (device
+FF, "DBC") interleaved with the DriveWire traffic. Core 0 picks the frames out
+of the stream, answers each one, and swaps the image in underneath core 1.
+
+dbc.c handles the framing and the protocol - it is shared with FujiNet Go, and
+copied here unchanged. This file is the glue: feed the demux, send the reply,
+stage the image into pages and slots.
 
     IN  3Eh     status
     IN  3Fh     read a byte received from the PC
     OUT 3Fh     send a byte to the PC
     OUT 3Eh     discard anything the PC has sent but the 8080 has not read
 
+    OUT 6Fh     select a page (0-15, wrapping)
     F8h-FBh     the ROM module's 8255A (mirrored on every port with A2 low)
 
 STATUS BITS
@@ -39,6 +44,8 @@ never touches the bus, because the two cores are independent.
 #include <hardware/structs/timer.h>
 
 #include <pmd85pico.h>
+
+#include "dbc.h"
 
 /*
 Console output, off by default. Every printf goes out the same CDC endpoint the
@@ -142,9 +149,6 @@ It holds the pages that are worth holding. Blank pages are detected at load time
 #define PAGE_COUNT  16                  // a 512KB MegaROM, IO8 only
 #define BANK_PORT   0x6F                // the page register, fully decoded
 
-#define ROMLOAD_DRIVE 3
-#define ROMLOAD_BLOCK 32768
-
 /*
 How many pages can hold real content at once.
 
@@ -170,9 +174,6 @@ static const uint8_t * volatile cur_page;
 static volatile uint8_t         cur_fill = 0xFF;
 static volatile uint8_t         cur_bank;
 
-extern const uint8_t  pmd_rom[];
-extern const uint32_t pmd_rom_size;
-
 /*
 The built-in image, in RAM copies.
 */
@@ -180,9 +181,27 @@ static const uint8_t *builtin_base;
 static uint32_t       builtin_len;
 
 /*
-Buffer for DriveWire sector = one 32K page
+One page, assembled from the 512-byte blocks FujiNet pushes.
 */
 static uint8_t blk_buf[PAGE_SIZE];
+
+/*
+The staging table, filled as pages arrive and copied over the live one on
+commit. File scope, not locals: a push spans separate begin/append/commit
+calls from the sink below.
+*/
+static int8_t   new_slot[PAGE_COUNT];
+static uint8_t  new_fill[PAGE_COUNT];
+static uint32_t stage_page;         // which page blk_buf is collecting
+static uint32_t stage_len;          // bytes in blk_buf
+static uint32_t used_slots;
+
+/*
+Slots are filled in place - there is no RAM to stage a 512K image and swap it
+in - so once one is written the live image is already broken. discard() then
+has to put the built-in image back rather than leave a mix of the two.
+*/
+static bool slots_written;
 
 /*
 What the 8080 would get from each of the four 8255 registers.
@@ -208,21 +227,19 @@ static bool     had_reset;
 static volatile bool restored;
 
 /*
-Set by core 1 on any reset, cleared by core 0 when it starts a load.
+Set by core 1 on any reset, cleared by core 0 when a push opens.
 
-A reset during a load is the one case where the two cores write the page table
-with no ordering between them. The 8080 is normally parked in its mount
-routine while the loader runs, so this needs someone to press reset at exactly
-the wrong moment - but the outcome is bad enough to be worth one flag:
+A reset during a push is the one case where the two cores write the page table
+with no ordering between them. It needs someone to press reset in the second
+the push takes - but the outcome is bad enough to be worth one flag:
 
   - a plain reset selects page 0 out of a table that is still being filled
-  - a double reset restores the built-in image, and then the loader commits
-    its own table over the top, silently undoing the restore the user just
-    asked for
+  - a double reset restores the built-in image, and then the push commits its
+    own table over the top, silently undoing the restore the user just asked
+    for
 
-Core 0 tests this before committing and reports LOAD_BROKEN instead, so a
-reset always wins. Checked once, off the bus path, after the transfer is
-already over.
+Core 0 tests this before committing and refuses the commit instead, so a reset
+always wins. Checked once, off the bus path, after the transfer is over.
 */
 static volatile bool reset_during_load;
 
@@ -471,252 +488,209 @@ static void banner(void) {
 
 /* ===========================================================================
 
-THE ROM LOADER
+THE ROM RECEIVER
 
-Per block conversation
+FujiNet pushes the image: SEGMENT_OPEN with the size, SEGMENT_WRITE every 512
+bytes, SEGMENT_CLOSE to commit. Each is a SLIP frame that has to be answered
+ACK or NAK within 100ms - its per-byte read timeout.
 
-    -> 'R'+128, drive, sector>>16, sector>>8, sector      5 bytes
-    <- one block of ROMLOAD_BLOCK bytes
-    -> checksum, 16-bit big-endian, sum of those bytes    2 bytes
-    <- return code                                        1 byte
+dbc_rx does the protocol. It has already refused a bad segment, mapper info, a
+size of 0 and anything over max_size before the sink below is called, and only
+commits when the byte count matches. The sink is just romload's staging: pages
+into blk_buf, blank pages into page_fill, the rest into slots.
 
-RC 0 means the block is good; ask for the next one. RC 211 is DriveWire's
-E_EOF and ends the transfer normally. Anything else is an error.
+discard() runs after EVERY segment, a successful one included, so it has to be
+harmless when there is nothing to undo.
 
 =========================================================================== */
 
-#define DW_READ     ('R' + 128)     // OP_READEX
-#define DW_OK       0
-#define DW_EOF      211             // E_EOF
+// Nothing arriving for this long with a segment open means the link died.
+#define DBC_IDLE_MS 1000
 
-// How long to wait for the server before giving up and going back to being a
-// pipe.
-#define DW_TIMEOUT_MS   5000
+static dbc_demux demux;
+static dbc_rx    rx;
 
-/*
-The mount-command sniffer.
+static long long  last_frame_ms;
+static uint32_t   n_frames;          // for the LED and the status line
+static uint32_t   rx_overflow;       // must stay 0; see the ring guard
 
-It matches this exchange, which is the Fuji SET DEVICE / MOUNT IMAGE sequence
-the emulator's BeckerMonitor keys on:
-
-    OUT E2   OUT 00   IN 01   OUT E2   OUT F8   OUT 03   OUT <any>
-
-Two directions, so the matcher has to see both streams. A byte in the wrong
-direction resets the match, as does a wrong value.
-
-The final byte is the drive slot and is matched as "any" so the sniffer fires
-on a mount to any slot; whether it was OUR slot is settled by asking the
-server for the image, not by the sniff.
-*/
-#define M_OUT   0x000
-#define M_IN    0x100
-#define M_ANY   0x1000
-
-static const uint16_t mount_pattern[] = {
-    M_OUT | 0xE2,
-    M_OUT | 0x00,
-    M_IN  | 0x01,
-    M_OUT | 0xE2,
-    M_OUT | 0xF8,
-    M_OUT | 0x03,
-    M_OUT | M_ANY,
-};
-#define MOUNT_LEN   (sizeof(mount_pattern) / sizeof(mount_pattern[0]))
-
-static uint32_t mount_idx;
-
-// Offset just past the byte that completed the pattern, or 0 for none. Set by
-// the sniffer, consumed once the run it sits in has been forwarded.
-static uint32_t mount_at;
-
-// Returns true on the byte that completes the pattern.
-static bool mount_sniff(uint8_t value, bool input) {
-    uint16_t p     = mount_pattern[mount_idx];
-    bool     p_in  = (p & M_IN) != 0;
-    bool     match = (p_in == input)
-                  && ((p & M_ANY) || (uint8_t)(p & 0xFF) == value);
-
-    if (!match) {
-        // A failed match still restarts if this byte begins the pattern.
-        mount_idx = 0;
-        p = mount_pattern[0];
-        if (((p & M_IN) != 0) == input
-            && ((p & M_ANY) || (uint8_t)(p & 0xFF) == value)) {
-            mount_idx = 1;
-        }
-        return false;
-    }
-
-    if (++mount_idx == MOUNT_LEN) {
-        mount_idx = 0;
-        return true;
-    }
-    return false;
+static long long now_ms(void) {
+    return (long long)(to_us_since_boot(get_absolute_time()) / 1000);
 }
 
-// blocking helpers, used only while the loader has the connection
+/*
+Classify the page sitting in blk_buf and give it a slot if it needs one.
 
-// The rings are not serviced in here, on purpose - see WHAT THE 8080 SEES.
-static bool dw_send(const uint8_t *buf, uint32_t len) {
-    if (!stdio_usb_connected()) {
+The blank-page check is what makes a 512K image fit: a page that is one value
+throughout costs a byte in page_fill instead of 32KB of SRAM.
+*/
+static bool stage_flush_page(void) {
+    if (stage_page >= PAGE_COUNT) {
+        LOG("  image is more than %u pages\n", (unsigned)PAGE_COUNT);
         return false;
     }
-    fwrite(buf, 1, len, stdout);
-    fflush(stdout);
+
+    uint8_t v0 = blk_buf[0];
+    bool    blank = true;
+    for (uint32_t i = 1; i < PAGE_SIZE; i++) {
+        if (blk_buf[i] != v0) {
+            blank = false;
+            break;
+        }
+    }
+
+    if (blank) {
+        new_slot[stage_page] = -1;
+        new_fill[stage_page] = v0;
+    } else {
+        if (used_slots >= ROMLOAD_SLOTS) {
+            LOG("  image needs more than %u content pages\n",
+                (unsigned)ROMLOAD_SLOTS);
+            return false;
+        }
+        for (uint32_t i = 0; i < PAGE_SIZE; i++) {
+            page_data[used_slots][i] = blk_buf[i];
+        }
+        new_slot[stage_page] = (int8_t)used_slots;
+        used_slots++;
+        slots_written = true;
+    }
+
+    stage_page++;
+    stage_len = 0;
     return true;
 }
 
-static bool dw_recv(uint8_t *buf, uint32_t len) {
-    absolute_time_t deadline = make_timeout_time_ms(DW_TIMEOUT_MS);
+static bool sink_can_open(void *ctx) {
+    (void)ctx;
+    return true;
+}
 
-    for (uint32_t got = 0; got < len; ) {
-        int c = getchar_timeout_us(1000);
-        if (c != PICO_ERROR_TIMEOUT) {
-            buf[got++] = (uint8_t)c;
-            deadline = make_timeout_time_ms(DW_TIMEOUT_MS);
-            continue;
+static bool sink_begin(void *ctx, uint32_t size) {
+    (void)ctx;
+    LOG("  push: %u bytes\n", (unsigned)size);
+
+    for (uint32_t i = 0; i < PAGE_COUNT; i++) {
+        new_slot[i] = -1;            // a page never sent reads as FFh, as in mrm
+        new_fill[i] = 0xFF;
+    }
+    stage_page    = 0;
+    stage_len     = 0;
+    used_slots    = 0;
+    slots_written = false;
+
+    // Anything from here on that resets the machine invalidates this push.
+    reset_during_load = false;
+    return true;
+}
+
+static bool sink_append(void *ctx, const uint8_t *data, size_t n) {
+    (void)ctx;
+    while (n) {
+        uint32_t room = PAGE_SIZE - stage_len;
+        uint32_t take = n < room ? (uint32_t)n : room;
+
+        for (uint32_t i = 0; i < take; i++) {
+            blk_buf[stage_len + i] = data[i];
         }
-        if (!stdio_usb_connected() || time_reached(deadline)) {
+        stage_len += take;
+        data      += take;
+        n         -= take;
+
+        if (stage_len == PAGE_SIZE && !stage_flush_page()) {
             return false;
         }
     }
     return true;
 }
 
-/*
-Pull the image down and install it.
+static bool sink_commit(void *ctx) {
+    (void)ctx;
 
-Two kinds of failure, and they need different handling by the caller:
-
-    LOAD_OK       the new image is live
-    LOAD_NONE     nothing was touched; the current image is still intact
-    LOAD_BROKEN   slots were already overwritten before the failure, so the
-                  current image no longer exists in full
-
-LOAD_BROKEN is the one that matters. Slots are filled in place - at these
-sizes there is no room to stage a whole image and swap it in - so a failure
-partway through has already destroyed some of what was being served. Carrying
-on would mean a module that is part old image and part new, which boots into
-something that behaves like a hardware fault. The caller must restore the
-built-in image on LOAD_BROKEN; there is nothing else it can safely do.
-
-Anything that fails BEFORE the first slot is written is LOAD_NONE, and the
-machine keeps running from whatever it already had.
-*/
-typedef enum { LOAD_OK, LOAD_NONE, LOAD_BROKEN } load_result;
-
-static load_result rom_load(uint32_t *loaded) {
-    uint32_t total      = 0;
-    uint32_t used_slots = 0;
-    uint32_t n_const    = 0;
-
-    // Built up as blocks arrive, copied over the live table once the whole
-    // image is in. Every page starts empty: a page the server never sends
-    // reads as FFh, the same as reading past the end of an image in mrm.
-    int8_t  new_slot[PAGE_COUNT];
-    uint8_t new_fill[PAGE_COUNT];
-    for (uint32_t i = 0; i < PAGE_COUNT; i++) {
-        new_slot[i] = -1;
-        new_fill[i] = 0xFF;
-    }
-
-    // Anything from here on that resets the machine invalidates this load.
-    reset_during_load = false;
-
-    for (uint32_t blk = 0; ; blk++) {
-
-        uint8_t cmd[5] = { DW_READ, ROMLOAD_DRIVE,
-                           (uint8_t)(blk >> 16), (uint8_t)(blk >> 8), (uint8_t)blk };
-        if (!dw_send(cmd, sizeof(cmd))) {
-            return used_slots ? LOAD_BROKEN : LOAD_NONE;
+    // A short last page is padded with FFh, then classified like any other.
+    if (stage_len) {
+        for (uint32_t i = stage_len; i < PAGE_SIZE; i++) {
+            blk_buf[i] = 0xFF;
         }
-
-        if (!dw_recv(blk_buf, ROMLOAD_BLOCK)) {
-            LOG("  timed out receiving block %u\n", (unsigned)blk);
-            return used_slots ? LOAD_BROKEN : LOAD_NONE;
+        stage_len = PAGE_SIZE;
+        if (!stage_flush_page()) {
+            return false;
         }
-
-        uint16_t sum = 0;
-        for (uint32_t i = 0; i < ROMLOAD_BLOCK; i++) {
-            sum += blk_buf[i];
-        }
-        uint8_t csum[2] = { (uint8_t)(sum >> 8), (uint8_t)sum };   // big-endian
-        if (!dw_send(csum, sizeof(csum))) {
-            return used_slots ? LOAD_BROKEN : LOAD_NONE;
-        }
-
-        uint8_t rc;
-        if (!dw_recv(&rc, 1)) {
-            LOG("  timed out waiting for RC on block %u\n", (unsigned)blk);
-            return used_slots ? LOAD_BROKEN : LOAD_NONE;
-        }
-
-        if (rc == DW_EOF) {
-            break;                      // that block was padding; image ends
-        }
-        if (rc != DW_OK) {
-            LOG("  server returned RC %u on block %u\n", (unsigned)rc, (unsigned)blk);
-            return used_slots ? LOAD_BROKEN : LOAD_NONE;
-        }
-
-        // A real block. Does it need a slot?
-        if (blk >= PAGE_COUNT) {
-            LOG("  image has more than %u pages - not loading it\n",
-                (unsigned)PAGE_COUNT);
-            return used_slots ? LOAD_BROKEN : LOAD_NONE;
-        }
-
-        uint8_t  v0 = blk_buf[0];
-        bool     constant = true;
-        for (uint32_t i = 1; i < ROMLOAD_BLOCK; i++) {
-            if (blk_buf[i] != v0) {
-                constant = false;
-                break;
-            }
-        }
-
-        if (constant) {
-            new_slot[blk] = -1;
-            new_fill[blk] = v0;
-            n_const++;
-        } else {
-            if (used_slots >= ROMLOAD_SLOTS) {
-                LOG("  image needs more than %u content pages - not loading it\n",
-                    (unsigned)ROMLOAD_SLOTS);
-                return used_slots ? LOAD_BROKEN : LOAD_NONE;
-            }
-            for (uint32_t i = 0; i < ROMLOAD_BLOCK; i++) {
-                page_data[used_slots][i] = blk_buf[i];
-            }
-            new_slot[blk] = (int8_t)used_slots;
-            used_slots++;
-        }
-        total += ROMLOAD_BLOCK;
-    }
-
-    if (total == 0) {
-        return LOAD_NONE;               // EOF on block 0: there was no image
     }
 
     // A reset while this was running wins.
     if (reset_during_load) {
-        LOG("  reset during load - discarding it\n");
-        return LOAD_BROKEN;
+        LOG("  reset during push - discarding it\n");
+        return false;
     }
 
-    // Commit the new table.
     for (uint32_t i = 0; i < PAGE_COUNT; i++) {
         page_slot[i] = new_slot[i];
         page_fill[i] = new_fill[i];
     }
     select_bank(0);
 
-    LOG("  %u pages: %u with content, %u constant\n",
-        (unsigned)(total / ROMLOAD_BLOCK), (unsigned)used_slots,
-        (unsigned)n_const);
+    LOG("  %u pages, %u with content\n",
+        (unsigned)stage_page, (unsigned)used_slots);
 
-    *loaded = total;
-    return LOAD_OK;
+    slots_written = false;          // the live image is the new one now
+    return true;
+}
+
+static void sink_discard(void *ctx) {
+    (void)ctx;
+    if (slots_written) {
+        // Part old image, part new. Only the built-in one is known complete.
+        LOG("  push failed after overwriting - restoring the built-in image\n");
+        install_builtin();
+        restored      = true;
+        slots_written = false;
+    }
+}
+
+static const dbc_sink sink = {
+    .can_open = sink_can_open,
+    .begin    = sink_begin,
+    .append   = sink_append,
+    .commit   = sink_commit,
+    .discard  = sink_discard,
+    .ctx      = NULL,
+};
+
+/*
+Bytes that were not part of a frame. They are the 8080's.
+
+Never drops one: the read loop keeps DBC_MAX_WIRE bytes of the ring free, which
+is the most a single fed byte can flush out of a capture.
+*/
+static void on_cpu(void *ctx, const uint8_t *bytes, size_t n) {
+    (void)ctx;
+    for (size_t i = 0; i < n; i++) {
+        if (RX_USED() >= RING_SIZE) {
+            rx_overflow++;
+            return;
+        }
+        rx_buf[rx_head & RING_MASK] = bytes[i];
+        rx_head++;
+    }
+}
+
+/*
+A frame. Answer it at once, and write the reply with ONE fwrite: FujiNet reads
+everything between the opening and closing C0 as the packet, so an 8080 byte
+or a printf landing inside it would corrupt the frame. Bytes before or after
+are fine - it stashes those as DriveWire traffic.
+*/
+static void on_frame(void *ctx, const dbc_packet *pkt, const uint8_t *wire, size_t n) {
+    (void)ctx; (void)wire; (void)n;
+
+    const uint8_t *reply = dbc_rx_handle(&rx, pkt);
+
+    fwrite(reply, 1, DBC_REPLY_LEN, stdout);
+    fflush(stdout);
+
+    last_frame_ms = now_ms();
+    n_frames++;
 }
 
 int main(void) {
@@ -725,6 +699,11 @@ int main(void) {
     builtin_base = pmd_rom;
     builtin_len  = pmd_rom_size;
     install_builtin();
+
+    // An image over PAGE_COUNT pages is refused at OPEN, before anything moves
+    dbc_demux_reset(&demux);
+    dbc_rx_init(&rx, &sink, PAGE_COUNT * PAGE_SIZE);
+    last_frame_ms = now_ms();
 
     busctrl_hw->priority = BUSCTRL_BUS_PRIORITY_PROC1_BITS;
     multicore_launch_core1(board);
@@ -772,69 +751,58 @@ int main(void) {
                     run = used;
                 }
 
-                // Sniff before forwarding
-                for (uint32_t i = 0; i < run; i++) {
-                    if (mount_sniff(tx_buf[off + i], false)) {
-                        mount_at = off + i + 1;
-                    }
-                }
-
                 fwrite(&tx_buf[off], 1, run, stdout);
                 fflush(stdout);
                 tx_tail += run;
-
-                // Load ROM image if mount command was detected
-                if (mount_at) {
-                    bool trailing = (mount_at == off + run);
-                    mount_at = 0;
-                    if (trailing) {
-                        LOG("  mount seen - loading ROM image\n");
-                        uint32_t n = 0;
-                        switch (rom_load(&n)) {
-                        case LOAD_OK:
-                            LOG("  loaded %u bytes\n", (unsigned)n);
-                            break;
-
-                        case LOAD_NONE:
-                            LOG("  load failed - keeping the current image\n");
-                            break;
-
-                        case LOAD_BROKEN:
-                            /*
-                            The load overwrote slots before it failed.
-                            Put the built-in image back.
-                            */
-                            LOG("  load failed after overwriting - "
-                                "restoring the built-in image\n");
-                            install_builtin();
-                            restored = true;
-                            break;
-                        }
-                    }
-                }
             }
 
-            // Take from the host only while there is room
-            for (int i = 0; i < 64 && RX_USED() < RING_SIZE; i++) {
+            /*
+            Take from the host, through the demux: DBC frames are answered and
+            kept out of the ring, everything else is the 8080's.
+
+            The headroom is DBC_MAX_WIRE, not 0. A capture that turns out not
+            to be a frame is flushed in one go, and one fed byte can flush up
+            to DBC_MAX_WIRE bytes - so that much has to be free before reading
+            each byte. Core 1 only drains the ring, so the room cannot vanish
+            underneath this.
+            */
+            for (int i = 0; i < 64 && RING_SIZE - RX_USED() > DBC_MAX_WIRE; i++) {
                 int c = getchar_timeout_us(0);
                 if (c == PICO_ERROR_TIMEOUT) {
                     break;
                 }
-                mount_sniff((uint8_t)c, true);
-                rx_buf[rx_head & RING_MASK] = (uint8_t)c;
-                rx_head++;
+                uint8_t b = (uint8_t)c;
+                dbc_demux_feed(&demux, &b, 1, now_ms(), on_cpu, on_frame, NULL);
             }
+
+            // An unterminated capture is the 8080's after 50ms of silence.
+            dbc_demux_poll(&demux, now_ms(), on_cpu, NULL);
+
+        }
+
+        /*
+        Nothing in dbc_rx notices FujiNet going away mid-push. A live push
+        never pauses this long - it times out after 100ms per byte - so a gap,
+        or the link dropping, means it is gone. The reset's discard puts the
+        built-in image back if slots were already overwritten.
+        */
+        if (dbc_rx_open(&rx) &&
+            (!connected || now_ms() - last_frame_ms > DBC_IDLE_MS)) {
+            LOG("  push lost - dropping it\n");
+            dbc_rx_reset(&rx);
         }
 
 #if ROMLOAD_VERBOSE
         if (time_reached(next)) {
             next = make_timeout_time_ms(1000);
-            LOG("ROMLOAD usb %s  in=%u out=%u  rx %u/%u tx %u/%u  rom in=%u\n",
+            LOG("ROMLOAD usb %s  in=%u out=%u  rx %u/%u tx %u/%u  rom in=%u  "
+                "dbc=%u ovf=%u\n",
                 connected ? "up" : "down",
                 (unsigned)n_in, (unsigned)n_out,
                 (unsigned)RX_USED(), RING_SIZE,
                 (unsigned)TX_USED(), RING_SIZE,
-                (unsigned)r_in);
+                (unsigned)r_in,
+                (unsigned)n_frames, (unsigned)rx_overflow);
         }
 
         if (reset) {
@@ -854,7 +822,7 @@ int main(void) {
 #endif
 
         if (led >= 0) {
-            uint32_t io_now = n_in + n_out + r_in;
+            uint32_t io_now = n_in + n_out + r_in + n_frames;
             if (io_now != io_seen) {
                 io_seen = io_now;
                 led_off = make_timeout_time_ms(LED_HOLD_MS);

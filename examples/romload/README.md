@@ -3,26 +3,42 @@
 A **Mega ROM module whose content the other end can replace while the machine
 is running**, plus a byte pipe between two PMD 85 I/O ports and the USB host.
 
-This is [`portproxy`](../portproxy) with two additions. Core 0 reads the byte
-stream as it passes, recognises the DriveWire command that mounts a ROM image,
-and fetches that image over the same connection. And the module it serves is a
-paged one — sixteen 32 KB pages selected by a write to port `6Fh`, the same
-register [`mrm`](../mrm) emulates.
+This is [`portproxy`](../portproxy) with two additions. Core 0 watches the
+PC→8080 direction for SLIP-framed FujiBus packets, answers them itself and
+keeps them out of the 8080's input — that is how FujiNet pushes a ROM image
+across. And the module it serves is a paged one — sixteen 32 KB pages selected
+by a write to port `6Fh`, the same register [`mrm`](../mrm) emulates.
 
 A plain 32 KB image still works, with the page left at 0.
 
 ## What happens on a mount
 
+Nothing is asked for and the 8080 is not involved. FujiNet mounts the image and
+pushes it:
+
 ```
-8080            OUT E2 00 · IN 01 · OUT E2 F8 03 <mode>      the mount slot 3 command
-card            ... forwards all of it, then stops being a pipe
-card -> PC      R+128, drive 3, sector 0                     its own request
-PC   -> card    32768 bytes
-card -> PC      16-bit big-endian checksum
-PC   -> card    RC 0
-card -> PC      R+128, drive 3, sector 1
-PC   -> card    RC 211  (E_EOF)
-card            publishes the image, resumes being a pipe
+PC   -> card    SEGMENT_OPEN   segment 0, image size
+card -> PC      ACK                                    or NAK, which ends it
+PC   -> card    SEGMENT_WRITE  512 bytes               repeated to the size
+card -> PC      ACK
+PC   -> card    SEGMENT_CLOSE                          no data = commit, 01 = abort
+card -> PC      ACK                                    the image is live
+```
+
+Pages are staged as they arrive and published as one table at CLOSE, so a push
+that fails part-way never leaves a half-written image on the bus. A page that
+is one repeated byte costs no slot, so a 512 KB `.mrm` with blank padding fits
+in twelve.
+
+An image over sixteen pages is refused at OPEN and the current one stays. If
+the content pages run out mid-push, or the PMD 85 is reset during one, the
+built-in image is put back.
+
+The protocol itself is in `dbc.c`/`dbc.h`, shared unchanged with FujiNet Go.
+Its vectors run on the host:
+
+```bash
+gcc -I. dbc.c dbc_test.c -o dbc_test && ./dbc_test
 ```
 
 ## Double reset restores the built-in image
@@ -58,5 +74,6 @@ status bits, the buffering, the flow control and the boot header format.
 
 ## The LED
 
-Lit for 100 ms after any byte crosses either port, so a transfer that is over in
-microseconds still shows up as a blink and a sustained one as a steady glow.
+Lit for 100 ms after any byte crosses either port, or any pushed packet is
+answered, so a transfer that is over in microseconds still shows up as a blink
+and a sustained one as a steady glow.
