@@ -131,6 +131,13 @@ static volatile uint32_t tx_head, tx_tail;
 // Set by core 1, serviced by core 0: discard whatever the 8080 queued outbound.
 static volatile bool tx_discard;
 
+/*
+Also core 1 to core 0. Clearing the ring is not the whole input discard: bytes
+that reached the card but have not been read into the ring yet would be handed
+over straight afterwards. Core 1 cannot drain them - stdio is core 0's.
+*/
+static volatile bool rx_drain;
+
 #define RX_USED()   (rx_head - rx_tail)
 #define TX_USED()   (tx_head - tx_tail)
 
@@ -357,10 +364,12 @@ static void __time_critical_func(resethandler)(bool asserted) {
         The outbound ring goes too: a half-written command from the program
         that just died would otherwise reach the server and have its answer
         read by the new one, one byte out of step for good. Core 0 has to do
-        that one - see tx_discard.
+        that one, and the input still short of the ring - see tx_discard and
+        rx_drain.
         */
         rx_tail    = rx_head;
         tx_discard = true;
+        rx_drain   = true;
 
         reset = true;
     }
@@ -426,7 +435,8 @@ static void __time_critical_func(board)(void) {
             } else if (port == PORT_STAT) {
 
                 if (data & CTL_RXDISC) {
-                    rx_tail = rx_head;              // core 1 owns rx_tail
+                    rx_tail  = rx_head;             // core 1 owns rx_tail
+                    rx_drain = true;                // the rest is core 0's
                 }
                 if (data & CTL_TXDISC) {
                     // Core 0 owns tx_tail: resetting it here would desync its
@@ -797,6 +807,23 @@ int main(void) {
         if (tx_discard) {
             tx_discard = false;
             tx_tail    = tx_head;
+        }
+
+        /*
+        Throw away what the host already sent. Stops at the first gap, so it
+        takes what has arrived and nothing that follows; the bound is there
+        because a host streaming without pause would otherwise hold core 0
+        here. Any half-captured frame is stale too, and dbc_demux_reset drops
+        a capture rather than flushing it at the 8080.
+        */
+        if (rx_drain) {
+            rx_drain = false;
+            for (int i = 0; i < 512; i++) {
+                if (getchar_timeout_us(0) == PICO_ERROR_TIMEOUT) {
+                    break;
+                }
+            }
+            dbc_demux_reset(&demux);
         }
 
         if (connected) {

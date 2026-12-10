@@ -81,13 +81,22 @@ later response one byte out of step, and a stream of fixed-length reads never
 resynchronises — the symptom is a program that talks correctly but displays
 empty fields.
 
-Clearing the outbound ring is not instant: core 1 records the request and core 0
-services it, because core 0 owns the tail index and resetting it from the bus
-side would desync a drain already in flight.
+Neither direction clears completely as the `OUT` retires. The ring the bus side
+owns goes at once, but the rest is core 0's — the outbound bytes already handed
+to stdio, and the inbound ones that reached the card without reaching the ring.
+Core 1 records the request and core 0 serves it on its next pass, microseconds
+later. Each index stays owned by one core, because a store from the other side
+would desync a transfer already in flight.
 
-Unlike the status bits, these are **not** in the PMD 85 emulator's Becker port
-yet — there was no discard there when it was written. Code that relies on them
-needs the emulator side added first.
+Dropping the inbound bytes that are only as far as the card is what makes the
+discard worth issuing: those would otherwise be handed over immediately after
+the ring was cleared. It stops at the first gap, so it takes what has arrived
+and nothing that follows. Bytes still crossing USB cannot be caught at all,
+which is why the discard belongs before *every* exchange that needs to start
+clean rather than only once at startup.
+
+**These match the PMD 85 emulator too**, so the same 8080 code runs against
+both.
 
 ## The split strobe
 
