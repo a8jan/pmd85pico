@@ -29,7 +29,7 @@ something on the other end is reading the stream.
     F8h-FBh     the ROM module's 8255A
 
 Identical to `term` — see its [README](../term/README.md) for the status bits,
-the buffering, the flow control and the boot header format.
+the control bits, the buffering, the flow control and the boot header format.
 
 ## The LED
 

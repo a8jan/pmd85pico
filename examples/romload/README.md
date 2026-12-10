@@ -71,7 +71,8 @@ cmake -B build -DROMLOAD_VERBOSE=1 . && cmake --build build
     F8h-FBh     the ROM module's 8255A
 
 Identical to [`term`](../term) — see its [README](../term/README.md) for the
-status bits, the buffering, the flow control and the boot header format.
+status bits, the control bits, the buffering, the flow control and the boot
+header format.
 
 ## The LED
 
